@@ -7,9 +7,8 @@ class Router {
 		});
 	}
 
-	get path() {
-		return this.hash.split('?')[0];
-	}
+	/** Derived, so readers re-run on a path change only, not on a query-only change. */
+	path = $derived(this.hash.split('?')[0]);
 
 	get query(): Record<string, string> {
 		const qs = this.hash.split('?')[1];

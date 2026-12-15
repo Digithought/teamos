@@ -12,7 +12,13 @@ import type { SiblingInfo } from './lib/types.js';
 
 let sibling = $state<SiblingInfo | null>(null);
 
-const memberMatch = $derived(router.match('/member/:name'));
+/**
+ * The name, not the match object: `router.match` returns a fresh object on every
+ * hash change, so passing `memberMatch.name` re-ran MemberDetail's load on any
+ * query-only change (a Mailbox dropping its `?msg=` deep link), which remounted
+ * the Mailbox and lost the thread the deep link had opened.
+ */
+const memberName = $derived(router.match('/member/:name')?.name ?? null);
 const isCompose = $derived(router.path === '/compose');
 const isOrg = $derived(router.path === '/org');
 const isNeeds = $derived(router.path === '/needs');
@@ -59,8 +65,8 @@ $effect(() => {
 </nav>
 
 <main class="main">
-	{#if memberMatch}
-		<MemberDetail name={memberMatch.name} />
+	{#if memberName}
+		<MemberDetail name={memberName} />
 	{:else if isCompose}
 		<ComposeMessage />
 	{:else if isOrg}
