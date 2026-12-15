@@ -24,7 +24,7 @@
  * env var per cycle (and the dashboard per chat); when it is set, `member` may
  * only name that member, except that the clerk may work on other members'
  * lists. Interactive sessions without it act as any member by passing
- * `member`. No call may send as a human member. See checkIdentity().
+ * `member`. No call may send as a human or system member. See checkIdentity().
  */
 
 import { readFile } from 'node:fs/promises';
@@ -68,13 +68,19 @@ const CROSS_MEMBER_AGENTS = new Set(['clerk']);
 const MAILBOX_TOOLS = new Set(['send_message', 'supersede_message', 'archive_message', 'unarchive_message']);
 const SENDING_TOOLS = new Set(['send_message', 'supersede_message']);
 
-/** Human members, from members.json (plus "Nate" in case the manifest can't be read). */
-async function humanMembers() {
-	const names = new Set(['nate']);
+/**
+ * Members no agent may send as, lowercased, by type: human members (plus
+ * "Nate" in case the manifest can't be read) and system members (machine
+ * senders such as a production monitor, which only the host writes as).
+ */
+async function hostOnlyMembers() {
+	const names = new Map([['nate', 'human']]);
 	try {
 		const manifest = JSON.parse(await readFile(join(teamDir, 'members.json'), 'utf-8'));
 		for (const m of manifest.members ?? []) {
-			if (m && m.type === 'human' && typeof m.name === 'string') names.add(m.name.toLowerCase());
+			if (m && (m.type === 'human' || m.type === 'system') && typeof m.name === 'string') {
+				names.set(m.name.toLowerCase(), m.type);
+			}
 		}
 	} catch {
 		/* keep the fallback */
@@ -88,8 +94,9 @@ async function humanMembers() {
  * - When the runner (cycle or dashboard chat) set TEAMOS_MEMBER_NAME, a
  *   `member` naming someone else is refused — except that the clerk may work
  *   on other members' lists (not their mailboxes).
- * - Nobody sends as a human member (Nate) through it, set identity or not;
- *   humans write from the dashboard or by hand.
+ * - Nobody sends as a human member (Nate) or a system member (Monitor)
+ *   through it, set identity or not; humans write from the dashboard or by
+ *   hand, and only the host writes as a system member.
  * Without TEAMOS_MEMBER_NAME (an interactive session) `member` is still
  * honoured, as before, for everything but sending as a human.
  */
@@ -105,8 +112,12 @@ async function checkIdentity(tool, args) {
 	}
 	if (SENDING_TOOLS.has(tool)) {
 		const sender = claimed || envMemberName;
-		if (sender && (await humanMembers()).has(String(sender).toLowerCase())) {
+		const kind = sender && (await hostOnlyMembers()).get(String(sender).toLowerCase());
+		if (kind === 'human') {
 			throw { code: -32602, message: `Agents can't send as ${sender}, a human member. Send as yourself.` };
+		}
+		if (kind === 'system') {
+			throw { code: -32602, message: `Agents can't send as ${sender}, a system member only the host writes as. Send as yourself.` };
 		}
 	}
 }
@@ -242,6 +253,11 @@ const BASE_TOOLS = [
 					description:
 						'ask "decide" only (required there): ISO date (e.g. "2026-11-20") after which you go ahead with the default if there is no answer. A bare date runs to the end of that day, UTC.',
 				},
+				urgent: {
+					type: 'boolean',
+					description:
+						'ask "decide" only: pages the human\'s phone. Set it only when the fix needs something only they can do or approve AND waiting until they next read their inbox would cause real harm (outage, money, security, data loss, launch-day breakage). Otherwise leave it out.',
+				},
 				resolves: {
 					type: 'string',
 					description:
@@ -297,6 +313,11 @@ const BASE_TOOLS = [
 					type: 'string',
 					description:
 						'ask "decide" only (required there): ISO date (e.g. "2026-11-20") after which you go ahead with the default if there is no answer. A bare date runs to the end of that day, UTC.',
+				},
+				urgent: {
+					type: 'boolean',
+					description:
+						'ask "decide" only: pages the human\'s phone. Set it only when the fix needs something only they can do or approve AND waiting until they next read their inbox would cause real harm (outage, money, security, data loss, launch-day breakage). Otherwise leave it out.',
 				},
 			},
 			required: ['supersedes', 'to', 'body'],
@@ -664,7 +685,7 @@ async function handleToolCall(name, args) {
 	await checkIdentity(name, args);
 	switch (name) {
 		case 'send_message': {
-			const { to, subject, body, cc, replyTo, projectCode, effort, ask, defaultBy, resolves } = args;
+			const { to, subject, body, cc, replyTo, projectCode, effort, ask, defaultBy, resolves, urgent } = args;
 			const { id, sentAt } = await adapter.sendMessage({
 				from: resolveMember(args),
 				to,
@@ -678,12 +699,13 @@ async function handleToolCall(name, args) {
 				default: args.default,
 				defaultBy,
 				resolves,
+				urgent,
 			});
 			return textResult({ id, sentAt, to, cc: cc ?? [] });
 		}
 
 		case 'supersede_message': {
-			const { supersedes, to, subject, body, cc, replyTo, projectCode, effort, ask, defaultBy } = args;
+			const { supersedes, to, subject, body, cc, replyTo, projectCode, effort, ask, defaultBy, urgent } = args;
 			const result = await adapter.supersedeMessage({
 				from: resolveMember(args),
 				supersedes,
@@ -697,6 +719,7 @@ async function handleToolCall(name, args) {
 				ask,
 				default: args.default,
 				defaultBy,
+				urgent,
 			});
 			return textResult(result);
 		}

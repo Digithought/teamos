@@ -13,6 +13,8 @@ interface AskState {
 	resolvedBy?: string;
 	resolvedAt?: string;
 	resolution?: 'answered' | 'default-applied';
+	/** decide only: the sender paged the human's phone. */
+	urgent?: boolean;
 }
 
 interface MessageSummary extends AskState {
@@ -95,6 +97,7 @@ interface MessagingAdapter {
 		default?: string;
 		defaultBy?: string;
 		resolves?: string;
+		urgent?: boolean;
 	}): Promise<{ id: string; sentAt: string }>;
 	supersedeMessage(args: {
 		from: string;
@@ -109,6 +112,7 @@ interface MessagingAdapter {
 		default?: string;
 		defaultBy?: string;
 		resolves?: string;
+		urgent?: boolean;
 	}): Promise<{ id: string; sentAt: string; supersededIds: string[]; unreadRemoved: number; alreadyDelivered: number }>;
 	readMessage(id: string, opts?: { inlineParent?: boolean }): Promise<Message>;
 	listInbox(member: string): Promise<MessageSummary[]>;
@@ -431,7 +435,7 @@ function isValidMemberName(name: string): boolean {
 interface ProfileFields {
 	title?: string;
 	description?: string;
-	type?: 'ai' | 'human';
+	type?: 'ai' | 'human' | 'system';
 	active?: boolean;
 	roles?: string[];
 }
@@ -768,6 +772,7 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		default?: string;
 		defaultBy?: string;
 		resolves?: string;
+		urgent?: boolean;
 	}) {
 		return messagingAdapter.sendMessage(msg);
 	}
@@ -797,12 +802,18 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		]) {
 			for (const entry of list) ids.add(entry.id);
 		}
+		// Machine alerts from a system member (e.g. Monitor) are for the agents
+		// on call, never for a human's attention, even if one is misaddressed.
+		const manifest = await readJson(join(teamDir, 'members.json'), { members: [] });
+		const system = new Set(
+			(manifest.members ?? []).filter((m: any) => m?.type === 'system').map((m: any) => m.name),
+		);
 		const now = Date.now();
 		const since = now - FYI_DAYS * 86_400_000;
 		const needs: object[] = [];
 		const fyi: object[] = [];
 		for (const m of (await readCachedMessages([...ids])).values()) {
-			if (m.from === member || m.supersededBy) continue;
+			if (m.from === member || m.supersededBy || system.has(m.from)) continue;
 			if (!(m.to ?? []).includes(member) && !(m.cc ?? []).includes(member)) continue;
 			if (m.ask === 'decide' && !m.resolvedBy) {
 				const deadline = defaultDeadline(m.defaultBy);
@@ -813,6 +824,7 @@ export function teamosApi(opts: ApiOptions): Plugin {
 					sentAt: m.sentAt,
 					default: m.default ?? '',
 					defaultBy: m.defaultBy ?? '',
+					urgent: m.urgent === true,
 					overdue: Number.isFinite(deadline) && now > deadline,
 				});
 			} else if (m.ask === 'fyi' && Date.parse(m.sentAt) >= since) {
@@ -931,7 +943,7 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		name: string;
 		title?: string;
 		description?: string;
-		type?: 'ai' | 'human';
+		type?: 'ai' | 'human' | 'system';
 		active?: boolean;
 		roles?: string[];
 		body?: string;

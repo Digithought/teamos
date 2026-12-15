@@ -4,7 +4,8 @@ export interface MemberEntry {
 	title: string;
 	roles: string[];
 	active: boolean;
-	type: 'human' | 'ai';
+	/** `system`: a machine sender (e.g. a production monitor) that only the host writes as; never cycled. */
+	type: 'human' | 'ai' | 'system';
 	/** Optional notes — e.g. "talk to this person about X" */
 	notes?: string;
 	/** Optional email — used by the dashboard to map proxy/SSO identity headers to this member. */

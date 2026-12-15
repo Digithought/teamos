@@ -2,6 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PRIORITY_ORDER } from './scheduler.mjs';
 import { checkPause, checkStop } from './util.mjs';
+import { WAKE_POLL_MS } from './wake.mjs';
 
 const IDLE_POLL_MS = 30 * 1000;
 
@@ -22,8 +23,9 @@ export async function loadSchedulerState(logsDir) {
 		const validTs = (v) => (typeof v === 'number' && v > 0 && v <= now ? v : 0);
 		const lastClerkAt = validTs(state.lastClerkAt);
 		const lastEfficiencyAt = validTs(state.lastEfficiencyAt);
+		const wakeConsumed = state.wakeConsumed && typeof state.wakeConsumed === 'object' ? state.wakeConsumed : {};
 		console.log('[runner] Restored scheduler state from previous run.');
-		return { lastServedAt, lastServedMember, vruntime, lastClerkAt, lastEfficiencyAt };
+		return { lastServedAt, lastServedMember, vruntime, lastClerkAt, lastEfficiencyAt, wakeConsumed };
 	} catch {
 		const lastServedAt = {};
 		const vruntime = {};
@@ -31,7 +33,7 @@ export async function loadSchedulerState(logsDir) {
 			lastServedAt[p] = Date.now();
 			vruntime[p] = 0;
 		}
-		return { lastServedAt, lastServedMember: {}, vruntime, lastClerkAt: 0, lastEfficiencyAt: 0 };
+		return { lastServedAt, lastServedMember: {}, vruntime, lastClerkAt: 0, lastEfficiencyAt: 0, wakeConsumed: {} };
 	}
 }
 
@@ -42,6 +44,7 @@ export async function saveSchedulerState(logsDir, state) {
 		vruntime: state.vruntime,
 		lastClerkAt: state.lastClerkAt,
 		lastEfficiencyAt: state.lastEfficiencyAt,
+		wakeConsumed: state.wakeConsumed,
 		updatedAt: new Date().toISOString(),
 	};
 	await writeFile(join(logsDir, 'scheduler-state.json'), `${JSON.stringify(out, null, '\t')}\n`, 'utf-8').catch(
@@ -60,6 +63,8 @@ export async function saveSchedulerState(logsDir, state) {
  *   probes are polled each idle tick (the adapter throttles itself) so a
  *   host-side condition can pull the next pass forward instead of waiting out
  *   the interval
+ * @param {Object} [wake] - host wake markers (see wake.mjs); when set, they
+ *   are checked every WAKE_POLL_MS and a due one ends the wait with 'wake'
  */
 export async function idleWait(
 	ms,
@@ -70,6 +75,7 @@ export async function idleWait(
 	getMembersWithWork,
 	remote = null,
 	adapters = {},
+	wake = null,
 ) {
 	const end = Date.now() + ms;
 	let lastRemotePullAt = Date.now();
@@ -108,7 +114,18 @@ export async function idleWait(
 		}
 		const remaining = end - Date.now();
 		const delay = Math.min(IDLE_POLL_MS, remaining);
-		if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+		if (delay > 0 && (await sleepUnlessWoken(delay, teamDir, wake))) return 'wake';
 	}
 	return 'interval';
+}
+
+/** Sleep `ms`, checking host wake markers every WAKE_POLL_MS. True if one fell due (and not paused). */
+async function sleepUnlessWoken(ms, teamDir, wake) {
+	const end = Date.now() + ms;
+	for (;;) {
+		if (wake && !(await checkPause(teamDir)) && (await wake.pending())) return true;
+		const left = end - Date.now();
+		if (left <= 0) return false;
+		await new Promise((r) => setTimeout(r, wake ? Math.min(WAKE_POLL_MS, left) : left));
+	}
 }

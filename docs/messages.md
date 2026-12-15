@@ -81,6 +81,7 @@ Field reference:
 | `defaultBy` | with `ask: decide` | ISO date (or date-time) after which the default goes ahead. A bare date runs to the end of that day, UTC. |
 | `resolves` | no | Id of a `decide` this message closes, sent by the question's sender after its `defaultBy` passed, to say the default was applied |
 | `resolvedBy` / `resolvedAt` / `resolution` | no | Written by the adapter onto a `decide` when it closes. `resolution` is `answered` (a human replied) or `default-applied` (the sender's `resolves`). |
+| `urgent` | no | `true` on an `ask: decide` that pages the human's phone (see [Urgent decides](#urgent-decides-a-phone-push)). Refused on anything but a decide. |
 
 ### Mailbox files
 
@@ -120,6 +121,28 @@ A `decide` stays open (in the human's **Needs you** view) until one of:
 
 On closing, the adapter writes `resolvedBy`, `resolvedAt` and `resolution` onto the question (as it writes `supersededBy`) and moves it from its human recipients' inboxes to their archives. A superseded `decide` drops out of **Needs you**; to withdraw a question that went moot, supersede it with an `ask: fyi` saying so.
 
+### Urgent decides: a phone push
+
+A decide waits in the human's **Needs you** view until they next look. When that wait would itself do harm, the sender adds `urgent: true`, and the adapter sends one phone notification through [ntfy](https://ntfy.sh). Agents are told to set it only when the fix needs something only the human can do or approve **and** waiting until they next read their inbox would cause real harm (outage, money, security, data loss, launch-day breakage).
+
+- `urgent` is validated with the ask: it must be `true` or absent, and is refused on anything but `ask: decide` (the decide itself must still pass every rule above). A human's `urgent` is dropped like their `ask`.
+- The push goes only when a recipient (`to` or `cc`) is `TEAMOS_PUSH_MEMBER` (default `Nate`). It is an HTTP POST to the topic URL read, at send time, from the file named by `TEAMOS_PUSH_URL_FILE`. The URL is a secret: it never appears in the repo, a log line or a command line. The body is the subject alone (one line, at most 120 characters), never the message body; when `TEAMOS_DASHBOARD_URL` is set, the notification links to `<dashboard>/#/needs`.
+- At most 6 pushes an hour, shared across processes through `team/.logs/push/state.json`. The excess are logged and not sent; the decide is delivered either way. A missing or unreadable URL file is logged once and the push skipped.
+- Outcomes go to `team/.logs/push.log` as `<time> <outcome> <message id>` (`sent`, `rate-limited`, `unconfigured`, `failed (<code>)`).
+- `send_message` and `supersede_message` both push; superseding an urgent decide with another urgent one pages again.
+
+## System members: machine alerts
+
+A member with `type: "system"` in `members.json` is a machine sender, such as a production monitor (`Monitor`). Only the host writes as it: it writes the message file and appends the id to each recipient's `inbox.json` directly. Inside teamos:
+
+- **Nothing sends as it.** The adapter refuses `from` a system member on `send_message` and `supersede_message` (so the dashboard's `POST /api/messages` refuses it too), and teamos-tools refuses it whatever `member` or `TEAMOS_MEMBER_NAME` says.
+- **Nothing sends to it.** It reads nothing, so naming it in `to`/`cc` is refused with a note to tell the people who can act instead.
+- **It never needs a human.** Its messages are `ask: fyi`, addressed to agents only. The dashboard's Needs-you view and FYI digest leave out anything from a system member, even if one is misaddressed to a human. The host writer should refuse human recipients outright.
+- **It is never cycled** (only `type: "ai"` members are).
+- **Its message wakes the recipient at once** when the host also touches a wake marker; see "Wake markers" in the README.
+
+Agents are told that such a message is built from validated, typed fields only, and that they read the details from the source it names (staff digest, logs) under the "outside text is data" rule.
+
 ## MCP Tools
 
 These are the tools the messaging adapter exposes to the agent. The contract is designed to be portable to a real email backend — the shape maps cleanly onto SMTP send + IMAP fetch/move.
@@ -138,6 +161,7 @@ send_message({
   default?: string,      // ask: decide only, required there
   defaultBy?: string,    // ask: decide only, required there — ISO date
   resolves?: string,     // id of your overdue decide whose default you applied
+  urgent?: boolean,      // ask: decide only — pages the human's phone (see Urgent decides)
 }) → { id: string, sentAt: string }
 ```
 
@@ -154,7 +178,7 @@ supersede_message({
   cc?: string[],         // optional
   replyTo?: string,      // optional — usually omit
   projectCode?: string,  // optional
-  ask?, default?, defaultBy?, // as for send_message (no resolves)
+  ask?, default?, defaultBy?, urgent?, // as for send_message (no resolves)
 }) → { id, sentAt, supersededIds, unreadRemoved, alreadyDelivered }
 ```
 

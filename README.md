@@ -298,6 +298,8 @@ In loop mode the runner:
 
 The scheduler tracks a virtual runtime (vruntime) for each priority. Each pass, it picks the priority with the lowest vruntime that has work. After running a cycle, vruntime advances by `1 / weight` — so higher-weight priorities advance slower and accumulate more cycles over time. A deficit cap prevents a newly-active priority from monopolizing cycles to "catch up" after a long idle period. Override weights with `--weight <priority>:<n>` (repeatable).
 
+**Wake markers** — A message from a system member (a machine sender such as `Monitor`, `type: "system"` in `members.json`; see `teamos/docs/messages.md`) can run its recipient at once instead of waiting its turn. After delivering one, the host touches `$TEAMOS_WAKE_DIR/<Member>`. A marker newer than the last one the runner took, for a member whose inbox holds a message from a system member, runs that member next at `pressing`: within 5 seconds when idle, or as soon as the member running now finishes (the rest of that cycle yields and is rescanned after). A marker for any other mail is used up and logged, and a member woken in the last 10 minutes waits for its normal turn. The runner never writes to the wake dir (the last mtime taken is kept in `scheduler-state.json`), so mount it read-only into the runner's environment and only the host can create markers. With `TEAMOS_WAKE_DIR` unset the fast path is off. See `scripts/lib/wake.mjs`.
+
 **Cadence** — Each priority has a minimum cooldown between serves, matching its urgency tempo:
 
 | Priority | Default cadence | Effect |
@@ -416,7 +418,7 @@ A unit of work can include:
 
 Messages behave like email — `from`, `to`, `cc`, `subject`, `body`, and an optional `replyTo` back-pointer that forms a thread. Every message is stored once in `team/messages/<id>.md` with YAML frontmatter; per-member mailboxes (`inbox.json`, `sent.json`, `archives.json`) are lists of message ids.
 
-Agents interact with messages exclusively through MCP tools — they never touch `team/messages/` or the mailbox json files directly. Every tool accepts an optional `member` argument identifying whose mailbox/todos/schedule/triggers the call operates against; when omitted, the server uses the `TEAMOS_MEMBER_NAME` set by the runner. Cycle agents never need to pass `member` explicitly — interactive sessions do. When the runner (or a dashboard chat) has set `TEAMOS_MEMBER_NAME`, `member` may only name that member — except that the clerk may work on other members' todos, events, triggers and watches (never their mailboxes) — and no call may send as a human member.
+Agents interact with messages exclusively through MCP tools — they never touch `team/messages/` or the mailbox json files directly. Every tool accepts an optional `member` argument identifying whose mailbox/todos/schedule/triggers the call operates against; when omitted, the server uses the `TEAMOS_MEMBER_NAME` set by the runner. Cycle agents never need to pass `member` explicitly — interactive sessions do. When the runner (or a dashboard chat) has set `TEAMOS_MEMBER_NAME`, `member` may only name that member — except that the clerk may work on other members' todos, events, triggers and watches (never their mailboxes) — and no call may send as a human member or a system member (a machine sender only the host writes as; see `teamos/docs/messages.md`).
 
 | Tool | Purpose |
 |---|---|

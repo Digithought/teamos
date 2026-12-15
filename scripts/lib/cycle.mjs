@@ -401,10 +401,12 @@ export async function runCycle({
 	failureState,
 	syncAdapter,
 	adapters,
+	wake = null,
 }) {
 	let memberRuns = 0;
 	let lastError = null;
 	let stopped = false;
+	let preempted = false;
 
 	for (const member of membersWithWork) {
 		if (useTimeout && Date.now() - startTime >= MAX_RUN_MS) break;
@@ -414,6 +416,13 @@ export async function runCycle({
 		}
 		if ((await waitWhilePaused(teamDir)) === 'stop') {
 			stopped = true;
+			break;
+		}
+		// A host wake marker (wake.mjs) is due: yield the rest of this cycle so
+		// the woken member runs next. The pass rescans for the rest afterwards.
+		if (wake && memberRuns > 0 && (await wake.pending())) {
+			preempted = true;
+			console.log(`[runner] Wake marker due — yielding after ${memberRuns} of ${membersWithWork.length} member(s).`);
 			break;
 		}
 
@@ -546,7 +555,7 @@ export async function runCycle({
 		await syncAdapter.push(repoRoot, label);
 	}
 
-	return { memberRuns, stopped, lastError };
+	return { memberRuns, stopped, lastError, preempted };
 }
 
 // ─── Pass execution ────────────────────────────────────────────────────────────
@@ -562,6 +571,7 @@ export async function runPass({
 	useTimeout,
 	syncAdapter,
 	adapters,
+	wake = null,
 }) {
 	const { lastServedAt, lastServedMember, vruntime } = schedulerState;
 	const weights = opts.weights;
@@ -607,6 +617,34 @@ export async function runPass({
 		}
 		if ((await waitWhilePaused(teamDir)) === 'stop') {
 			return { cycleCount, totalMemberRuns, stopped: true, timedOut: false, passErrors };
+		}
+
+		// A system member's alert reached someone and the host touched their
+		// wake marker (wake.mjs): run them now, at pressing, outside the fair
+		// scheduler's accounting.
+		const woken = wake ? await wake.take() : [];
+		if (woken.length > 0) {
+			cycleCount++;
+			console.log(`\n[runner] Cycle ${cycleCount}, wake (pressing), members: ${woken.map((m) => m.name).join(', ')}`);
+			const result = await runCycle({
+				membersWithWork: woken,
+				priority: 'pressing',
+				cycleCount,
+				opts,
+				teamDir,
+				logsDir,
+				version,
+				repoRoot,
+				startTime,
+				useTimeout,
+				failureState,
+				syncAdapter,
+				adapters,
+			});
+			totalMemberRuns += result.memberRuns;
+			if (result.lastError) passErrors.push(result.lastError);
+			if (result.stopped) return { cycleCount, totalMemberRuns, stopped: true, timedOut: false, passErrors };
+			continue;
 		}
 
 		// Scan all eligible priorities for work
@@ -662,12 +700,14 @@ export async function runPass({
 			failureState,
 			syncAdapter,
 			adapters,
+			wake,
 		});
 		totalMemberRuns += result.memberRuns;
 		if (result.lastError) passErrors.push(result.lastError);
 		budgetSpent[pickedPriority] = (budgetSpent[pickedPriority] ?? 0) + result.memberRuns;
-		if (membersToRun.length > 0) {
-			lastServedMember[pickedPriority] = membersToRun[membersToRun.length - 1].name;
+		// The last member that actually ran: a cycle can yield to a wake early.
+		if (result.memberRuns > 0) {
+			lastServedMember[pickedPriority] = membersToRun[result.memberRuns - 1].name;
 		}
 		lastServedAt[pickedPriority] = Date.now();
 

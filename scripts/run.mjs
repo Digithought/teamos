@@ -63,6 +63,7 @@ import { createSyncAdapter } from './lib/sync/index.mjs';
 import { createTasksAdapter } from './lib/tasks/index.mjs';
 import { createTriggersAdapter } from './lib/triggers/index.mjs';
 import { createWatchesAdapter } from './lib/watches/index.mjs';
+import { createWake } from './lib/wake.mjs';
 import { buildLogPath, checkStop, ensureLogsDir, pathExists, waitWhilePaused } from './lib/util.mjs';
 import {
 	ensureDailyCheckinEvents,
@@ -507,6 +508,7 @@ async function main() {
 		`  Cadences: ${cadenceStr}`,
 		budgetStr ? `  Budgets: ${budgetStr}` : null,
 		opts.loop ? `  Interval: ${opts.intervalMs / 60000}min` : null,
+		process.env.TEAMOS_WAKE_DIR ? `  Wake markers: ${process.env.TEAMOS_WAKE_DIR}` : null,
 		'═'.repeat(72),
 	]
 		.filter(Boolean)
@@ -515,6 +517,14 @@ async function main() {
 
 	const logsDir = await ensureLogsDir(teamDir);
 	const schedulerState = await loadSchedulerState(logsDir);
+	// Host wake markers for system members' alerts (wake.mjs); off unless TEAMOS_WAKE_DIR is set.
+	const wake = createWake({
+		wakeDir: process.env.TEAMOS_WAKE_DIR,
+		teamDir,
+		members,
+		messaging: adapters.messaging,
+		consumed: schedulerState.wakeConsumed,
+	});
 
 	// Initialize sync adapter (one-time setup)
 	if (syncAdapter) {
@@ -559,6 +569,7 @@ async function main() {
 				useTimeout: false,
 				syncAdapter,
 				adapters,
+				wake,
 			});
 
 			// Post-pass maintenance
@@ -600,6 +611,7 @@ async function main() {
 					(m, p, t) => getMembersWithWork(m, p, t, adapters),
 					syncAdapter ? { syncAdapter, workDir: repoRoot, intervalMs: opts.remotePullMs } : null,
 					adapters,
+					wake,
 				);
 				if (reason === 'stop') {
 					console.log('\n[runner] Stop file detected — exiting loop.');
@@ -607,6 +619,9 @@ async function main() {
 				}
 				if (reason === 'work') {
 					console.log('[runner] New work detected — starting next pass early.');
+				}
+				if (reason === 'wake') {
+					console.log('[runner] Wake marker — starting next pass now.');
 				}
 			} else {
 				console.log(`[runner] Pass took ${Math.round(elapsed / 60000)}min (overran interval) — starting next pass.`);

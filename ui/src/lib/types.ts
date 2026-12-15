@@ -2,7 +2,7 @@ export interface MemberSummary {
 	name: string;
 	title: string;
 	roles: string[];
-	type: 'ai' | 'human';
+	type: 'ai' | 'human' | 'system';
 	active: boolean;
 	notes?: string;
 	email?: string;
@@ -30,6 +30,8 @@ export interface AskState {
 	resolves?: string;
 	resolvedBy?: string;
 	resolution?: 'answered' | 'default-applied';
+	/** decide only: the sender paged the human's phone. */
+	urgent?: boolean;
 }
 
 export interface MessageSummary extends AskState {
@@ -109,6 +111,8 @@ export interface NeedsItem {
 	defaultBy: string;
 	/** `defaultBy` has passed: the sender may apply the default now. */
 	overdue: boolean;
+	/** The sender marked it urgent and paged the human's phone. */
+	urgent: boolean;
 }
 
 export interface FyiItem {

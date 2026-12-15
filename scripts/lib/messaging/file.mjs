@@ -3,6 +3,7 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isEffort, optionalEffort } from '../effort.mjs';
 import { pathExists } from '../util.mjs';
+import { notifyUrgent } from './push.mjs';
 
 /**
  * File-based messaging adapter.
@@ -69,6 +70,7 @@ function serializeMessage(msg) {
 	if (msg.resolvedBy) lines.push(`resolvedBy: ${msg.resolvedBy}`);
 	if (msg.resolvedAt) lines.push(`resolvedAt: ${msg.resolvedAt}`);
 	if (msg.resolution) lines.push(`resolution: ${msg.resolution}`);
+	if (msg.urgent) lines.push('urgent: true');
 	lines.push('---', '', (msg.body ?? '').trimEnd(), '');
 	return lines.join('\n');
 }
@@ -113,6 +115,7 @@ function normalizeMessage(metadata, body) {
 		resolvedBy: optionalString(metadata.resolvedBy),
 		resolvedAt: optionalString(metadata.resolvedAt),
 		resolution: optionalString(metadata.resolution),
+		urgent: metadata.urgent === 'true' ? true : undefined,
 		body,
 	};
 }
@@ -187,10 +190,20 @@ const ASK_HOW_TO = [
 	'Replies (`replyTo` set) need no `ask`, unless they add a human who was not on the parent message: that counts as starting a thread.',
 ].join('\n');
 
+const URGENT_HOW_TO =
+	'`urgent: true` pages the human\'s phone, so it goes only on an `ask: "decide"`, and only when the fix needs something only they can do or approve AND waiting until they next read their inbox would cause real harm (an outage, money, security, data loss, launch-day breakage). Otherwise send a plain decide.';
+
 export class FileMessagingAdapter {
-	constructor(teamDir) {
+	/**
+	 * @param {string} teamDir
+	 * @param {{ push?: (msg: Object) => Promise<unknown> }} [options] — `push` is
+	 *   called after every send with the stored message; it pages the human
+	 *   when the message is an urgent decide (see push.mjs). Tests stub it.
+	 */
+	constructor(teamDir, { push } = {}) {
 		this.teamDir = teamDir;
 		this.messagesDir = join(teamDir, 'messages');
+		this._push = push ?? ((msg) => notifyUrgent(teamDir, msg));
 	}
 
 	// ─── Paths ─────────────────────────────────────────────────────────────────
@@ -248,6 +261,32 @@ export class FileMessagingAdapter {
 	async humanMembers() {
 		const roster = await this._loadRoster();
 		return new Set((roster ?? []).filter((m) => m.type === 'human').map((m) => m.name));
+	}
+
+	/**
+	 * Names of system members (`type: "system"`): machine senders such as a
+	 * production monitor. Only the host writes as them, straight into the
+	 * store; nothing in teamos sends as or to them. Empty without a roster.
+	 */
+	async systemMembers() {
+		const roster = await this._loadRoster();
+		return new Set((roster ?? []).filter((m) => m.type === 'system').map((m) => m.name));
+	}
+
+	async _refuseSystemParties(op, from, to, cc) {
+		const system = await this.systemMembers();
+		if (system.size === 0) return;
+		if (system.has(from)) {
+			throw new MessageValidationError(
+				`${op}: ${from} is a system member: only the host writes as it. Send as yourself.`,
+			);
+		}
+		const named = [...(to ?? []), ...(cc ?? [])].filter((r) => system.has(r));
+		if (named.length > 0) {
+			throw new MessageValidationError(
+				`${op}: ${named.join(', ')} ${named.length === 1 ? 'is a system member' : 'are system members'} (machine alerts) and reads nothing. Leave ${named.length === 1 ? 'it' : 'them'} off; tell the people who can act instead.`,
+			);
+		}
 	}
 
 	_assertInRoster(role, name, roster) {
@@ -378,10 +417,11 @@ export class FileMessagingAdapter {
 			default: msg.default == null ? undefined : oneLine(msg.default) || undefined,
 			defaultBy: msg.defaultBy == null ? undefined : String(msg.defaultBy).trim() || undefined,
 			resolves: msg.resolves ? oneLine(msg.resolves) || undefined : undefined,
+			urgent: msg.urgent === true || msg.urgent === 'true' ? true : undefined,
 		};
 		// A human writes what they like, and their asks mean nothing to anyone.
 		if (humans.has(from)) {
-			return { ask: undefined, default: undefined, defaultBy: undefined, resolves: fields.resolves };
+			return { ask: undefined, default: undefined, defaultBy: undefined, resolves: fields.resolves, urgent: undefined };
 		}
 		const humanRecipients = [...new Set([...(to ?? []), ...(cc ?? [])])].filter((r) => humans.has(r));
 		const fail = (text) => {
@@ -432,6 +472,12 @@ export class FileMessagingAdapter {
 			}
 		} else if (fields.default !== undefined || fields.defaultBy !== undefined) {
 			fail('`default` and `defaultBy` only apply to ask: "decide". Drop them, or make this a decide.');
+		}
+		if (msg.urgent != null && msg.urgent !== false && !fields.urgent) {
+			fail(`urgent must be true or left out, not ${JSON.stringify(msg.urgent)}.\n${URGENT_HOW_TO}`);
+		}
+		if (fields.urgent && fields.ask !== 'decide') {
+			fail(`urgent: true needs ask: "decide"${fields.ask ? `, not ask: "${fields.ask}"` : ''}.\n${URGENT_HOW_TO}`);
 		}
 
 		if (fields.resolves !== undefined) {
@@ -499,6 +545,21 @@ export class FileMessagingAdapter {
 		}
 	}
 
+	/**
+	 * Page the human about an urgent decide put to them. The message is already
+	 * stored and delivered, so a failure here is logged by the notifier and
+	 * never fails the send.
+	 */
+	async _pushIfUrgent(msg, humans) {
+		if (!msg.urgent || msg.ask !== 'decide') return;
+		if (!recipientsOf(msg).some((r) => humans.has(r))) return;
+		try {
+			await this._push(msg);
+		} catch {
+			/* the notifier logs its own failures */
+		}
+	}
+
 	// ─── Core operations ───────────────────────────────────────────────────────
 
 	async hasMessages(member) {
@@ -514,6 +575,7 @@ export class FileMessagingAdapter {
 		if (body == null) throw new Error('sendMessage: body is required');
 
 		await this._validateParties('sendMessage', from, to, cc);
+		await this._refuseSystemParties('sendMessage', from, to, cc);
 		const humans = await this.humanMembers();
 		const ask = await this._checkAsk('sendMessage', { ...args, replyTo }, humans);
 		const effort = this._checkEffort('sendMessage', from, args.effort, humans);
@@ -553,6 +615,7 @@ export class FileMessagingAdapter {
 		const sent = { id, from, to, cc, replyTo, ...ask };
 		await this._deliver(sent, humans);
 		await this._applyResolution(sent, humans);
+		await this._pushIfUrgent({ ...sent, subject: derivedSubject }, humans);
 
 		return { id, sentAt };
 	}
@@ -586,6 +649,7 @@ export class FileMessagingAdapter {
 		if (body == null) throw new Error('supersedeMessage: body is required');
 
 		await this._validateParties('supersedeMessage', from, to, cc);
+		await this._refuseSystemParties('supersedeMessage', from, to, cc);
 		const humans = await this.humanMembers();
 		const ask = await this._checkAsk('supersedeMessage', args, humans);
 		const effort = this._checkEffort('supersedeMessage', from, args.effort, humans);
@@ -672,6 +736,7 @@ export class FileMessagingAdapter {
 
 		// Deliver the new message normally.
 		await this._deliver({ id, from, to, cc, ...ask }, humans);
+		await this._pushIfUrgent({ id, from, to, cc, subject: derivedSubject, ...ask }, humans);
 
 		return { id, sentAt, supersededIds: [...supersedes], unreadRemoved, alreadyDelivered: stillReachable.length };
 	}
@@ -727,6 +792,7 @@ export class FileMessagingAdapter {
 				resolves: msg.resolves,
 				resolvedBy: msg.resolvedBy,
 				resolution: msg.resolution,
+				urgent: msg.urgent,
 			});
 		}
 		entries.sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));

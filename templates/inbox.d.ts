@@ -44,6 +44,13 @@ export interface AskArgs {
 	 * question; filed to the human's archives.
 	 */
 	resolves?: string;
+	/**
+	 * decide only: page the human's phone. Only when the fix needs something
+	 * only they can do or approve AND waiting until they next read their inbox
+	 * would cause real harm (outage, money, security, data loss, launch-day
+	 * breakage).
+	 */
+	urgent?: boolean;
 }
 
 /** Ask state on a stored message. `resolvedBy` / `resolvedAt` / `resolution` are written by the adapter. */
