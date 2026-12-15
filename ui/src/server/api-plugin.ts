@@ -592,6 +592,24 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		return msg;
 	}
 
+	/** How many message files one request reads at once (see readCachedMessages). */
+	const READ_BATCH = 64;
+
+	/**
+	 * readCachedMessage over many ids, in parallel batches: one file at a time,
+	 * a ~1,900-message member took minutes on a cold disk. Missing ids are absent
+	 * from the result.
+	 */
+	async function readCachedMessages(ids: string[]): Promise<Map<string, Message>> {
+		const out = new Map<string, Message>();
+		for (let i = 0; i < ids.length; i += READ_BATCH) {
+			const batch = ids.slice(i, i + READ_BATCH);
+			const msgs = await Promise.all(batch.map((id) => readCachedMessage(id)));
+			msgs.forEach((m, j) => m && out.set(batch[j], m));
+		}
+		return out;
+	}
+
 	function normalizeSubject(subject: string): string {
 		return (subject ?? '').replace(/^(\s*re:\s*)+/i, '').trim();
 	}
@@ -628,15 +646,16 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		}
 
 		// Every mailbox message, plus every ancestor reachable from one.
+		// Read a generation at a time: the mailboxes first, then whichever parents
+		// that wave named and no earlier wave loaded.
 		const loaded = new Map<string, Message>();
-		const pending = [...boxesById.keys()];
-		while (pending.length > 0) {
-			const id = pending.pop() as string;
-			if (loaded.has(id)) continue;
-			const msg = await readCachedMessage(id);
-			if (!msg) continue;
-			loaded.set(id, msg);
-			if (msg.replyTo && !loaded.has(msg.replyTo)) pending.push(msg.replyTo);
+		const tried = new Set<string>();
+		let wave = [...boxesById.keys()];
+		while (wave.length > 0) {
+			for (const id of wave) tried.add(id);
+			const got = await readCachedMessages(wave);
+			for (const [id, msg] of got) loaded.set(id, msg);
+			wave = [...new Set([...got.values()].map((m) => m.replyTo).filter((p): p is string => !!p && !tried.has(p)))];
 		}
 
 		// Root + depth per message. Memoized, and cycle-guarded: replyTo is written
@@ -782,9 +801,8 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		const since = now - FYI_DAYS * 86_400_000;
 		const needs: object[] = [];
 		const fyi: object[] = [];
-		for (const id of ids) {
-			const m = await readCachedMessage(id);
-			if (!m || m.from === member || m.supersededBy) continue;
+		for (const m of (await readCachedMessages([...ids])).values()) {
+			if (m.from === member || m.supersededBy) continue;
 			if (!(m.to ?? []).includes(member) && !(m.cc ?? []).includes(member)) continue;
 			if (m.ask === 'decide' && !m.resolvedBy) {
 				const deadline = defaultDeadline(m.defaultBy);
