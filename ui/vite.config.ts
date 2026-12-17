@@ -57,6 +57,7 @@ export default defineConfig(async () => {
 		],
 		server: {
 			port: 3003,
+			allowedHosts: ['digithought-srv.tail2d39e6.ts.net'],
 		},
 	};
 });
