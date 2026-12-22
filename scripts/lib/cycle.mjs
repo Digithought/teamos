@@ -36,7 +36,7 @@ function formatRecipients(to, cc) {
 	return parts.join('  ');
 }
 
-function renderMessage(msg, { heading, headingLevel = '###' }) {
+export function renderMessage(msg, { heading, headingLevel = '###' }) {
 	const lines = [];
 	lines.push(`${headingLevel} ${heading}`);
 	lines.push('');
@@ -106,17 +106,20 @@ async function pushMessages(out, summaries, messagingAdapter) {
 	}
 }
 
-function formatTodoForPrompt(item) {
+/** `forOwner: false` is for showing it to someone else: how to finish it is the owner's business. */
+export function formatTodoForPrompt(item, { forOwner = true } = {}) {
 	const parts = [];
 	parts.push(
 		`- [${item.priority}]${item.status === 'blocked' ? ' [BLOCKED]' : ''} ${item.title}  \`(id: ${item.id})\``,
 	);
 	if (item.description) parts.push(`    ${item.description.replace(/\n/g, '\n    ')}`);
 	if (item.from) {
-		parts.push(`    assigned by ${item.from}: finish it with \`complete_todo\` and an \`answer\`, which is sent to them`);
+		parts.push(
+			`    assigned by ${item.from}${forOwner ? ': finish it with `complete_todo` and an `answer`, which is sent to them' : ''}`,
+		);
 	}
 	if (item.messageId) parts.push(`    message: ${item.messageId}`);
-	if (item.default) parts.push(`    if you don't answer by ${item.defaultBy}: ${item.default}`);
+	if (item.default) parts.push(`    with no answer by ${item.defaultBy}: ${item.default}`);
 	if (item.projectCode) parts.push(`    project: ${item.projectCode}`);
 	if (item.effort) parts.push(`    effort: ${item.effort}`);
 	if (item.notes) parts.push(`    notes: ${item.notes.replace(/\n/g, '\n    ')}`);
