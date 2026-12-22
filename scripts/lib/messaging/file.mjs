@@ -526,11 +526,13 @@ export class FileMessagingAdapter {
 
 	/**
 	 * @param {Object} args
-	 * @param {{ answersTask?: boolean }} [context] — for callers inside teamos,
-	 *   never from tool input: this is the answer to a task the recipient
-	 *   assigned, so it is a reply even with no message to reply to.
+	 * @param {{ answersTask?: boolean, isRecord?: boolean }} [context] — for callers
+	 *   inside teamos, never from tool input. `answersTask`: this is the answer to a
+	 *   task the recipient assigned, so it is a reply even with no message to reply
+	 *   to. `isRecord`: it only files something that happened elsewhere (a chat), so
+	 *   it settles nothing further up its thread.
 	 */
-	async sendMessage(args, { answersTask = false } = {}) {
+	async sendMessage(args, { answersTask = false, isRecord = false } = {}) {
 		const { from, to, cc, subject, body, projectCode } = args;
 		let { replyTo } = args;
 		if (!from) throw new Error('sendMessage: from is required');
@@ -577,7 +579,7 @@ export class FileMessagingAdapter {
 
 		const sent = { id, from, to, cc, replyTo, ...ask };
 		await this._deliver(sent, humans);
-		await this._applyResolution(sent, humans, { answersTask });
+		if (!isRecord) await this._applyResolution(sent, humans, { answersTask });
 
 		return { id, sentAt };
 	}

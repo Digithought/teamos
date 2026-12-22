@@ -170,5 +170,13 @@ test('an open chat takes the item on, once, and keeps it over a restart and a co
 
 		const next = await later.create({ member: 'Ada', human: 'Nate', continueFrom: open.id });
 		assert.deepEqual(titles(next), titles(open));
+
+		// A task put to the human after the first part points at its record. Filing the second
+		// part replies to that record, but it is still not an answer.
+		await ask(tasks, { messageId: filed, title: 'Second question' });
+		await later.turn(next.id, 'something else');
+		await later.end(next.id);
+		await later.settled();
+		assert.equal((await tasks.listTodos('Nate')).length, 2);
 	});
 });

@@ -775,7 +775,7 @@ export class ChatSessions {
 			startedAt: session.startedAt,
 			endedAt: record.endedAt,
 		});
-		const { id: messageId } = await this.adapters.messaging.sendMessage(message);
+		const { id: messageId } = await this.adapters.messaging.sendMessage(message, { isRecord: true });
 		await this.adapters.messaging.archiveMessage(session.member, messageId);
 		record.messageId = messageId;
 		record.threadMessageId = messageId;
