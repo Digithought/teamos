@@ -19,6 +19,7 @@ import { access, lstat, mkdir, readFile, symlink, writeFile } from 'node:fs/prom
 import { dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { latestVersion, writeVersion } from './lib/migrate.mjs';
 
 // ─── Configuration ─────────────────────────────────────────────────────────────
 
@@ -224,7 +225,12 @@ async function createTeamScaffold(projectRoot) {
 
 	// Create workspace files
 	await writeIfMissing(join(teamDir, 'org.md'), DEFAULT_ORG, 'team/org.md');
-	await writeIfMissing(join(teamDir, 'members.json'), '{\n  "members": []\n}\n', 'team/members.json');
+	const isNewTeam = await writeIfMissing(join(teamDir, 'members.json'), '{\n  "members": []\n}\n', 'team/members.json');
+	// An existing team without a schema.json has upgrades to run: leave that to the loop (lib/migrate.mjs).
+	if (isNewTeam) {
+		await writeVersion(teamDir, await latestVersion());
+		log('Created team/schema.json');
+	}
 	await writeIfMissing(join(teamDir, 'memos.json'), '{\n  "items": []\n}\n', 'team/memos.json');
 	await writeIfMissing(join(teamDir, 'projects.json'), '{\n  "projects": []\n}\n', 'team/projects.json');
 
