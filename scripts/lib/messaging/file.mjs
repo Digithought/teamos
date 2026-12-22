@@ -2,8 +2,9 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isEffort, optionalEffort } from '../effort.mjs';
+import { isOverdue, oneLine } from '../tasks/deadline.mjs';
+import { closeLinkedTodos, relinkTodos } from '../tasks/store.mjs';
 import { pathExists } from '../util.mjs';
-import { notifyUrgent } from './push.mjs';
 
 /**
  * File-based messaging adapter.
@@ -64,6 +65,7 @@ function serializeMessage(msg) {
 	if (msg.projectCode) lines.push(`projectCode: ${msg.projectCode}`);
 	if (msg.effort) lines.push(`effort: ${msg.effort}`);
 	if (msg.ask) lines.push(`ask: ${msg.ask}`);
+	// A frontmatter value is one line; a newline in it would start a forged field.
 	if (msg.default) lines.push(`default: ${oneLine(msg.default)}`);
 	if (msg.defaultBy) lines.push(`defaultBy: ${msg.defaultBy}`);
 	if (msg.resolves) lines.push(`resolves: ${msg.resolves}`);
@@ -73,13 +75,6 @@ function serializeMessage(msg) {
 	if (msg.urgent) lines.push('urgent: true');
 	lines.push('---', '', (msg.body ?? '').trimEnd(), '');
 	return lines.join('\n');
-}
-
-/** A frontmatter value is one line; a newline in it would start a forged field. */
-function oneLine(value) {
-	return String(value ?? '')
-		.replace(/[\r\n]+/g, ' ')
-		.trim();
 }
 
 /** A string field, or undefined. An array (a value that happened to look like `[...]`) is rejoined. */
@@ -128,30 +123,27 @@ function recipientsOf(msg) {
 	return [...(msg.to ?? []), ...(msg.cc ?? [])];
 }
 
-
 // ─── Asks: what a message to a human wants from them ──────────────────────────
 //
 // A human member gets far more mail than they can read, and most of it does
-// not need them. So a message an agent *initiates* to a human (no `replyTo`)
-// must say what it wants:
+// not need them. What does need them is a task on their list (assign_todo, see
+// docs/tasks.md), so the only thing left for an agent to *start* a thread to a
+// human about is news:
 //
-//   ask: decide — one standalone question. Carries `default` (what happens if
-//                 the human says nothing) and `defaultBy` (when it happens).
-//                 Silence means the default goes ahead; nobody waits.
 //   ask: fyi    — no attention needed. Delivered to the human's archives, not
 //                 their inbox, and shown in the dashboard's FYI digest.
 //
 // Replies are conversational and need no `ask`, unless they add a human who
-// wasn't on the parent: that counts as starting a thread. Messages from a human are not
-// checked. Messages written before this rule have no `ask` and read as
-// untagged. A `decide` closes (resolvedBy is written onto it) when a human
-// recipient replies in its thread, or when its sender sends a message with
-// `resolves: <id>` once `defaultBy` has passed, saying the default was applied.
+// wasn't on the parent: that counts as starting a thread. Messages from a human
+// are not checked.
+//
+// `ask: decide` is how questions were put before they were tasks. New ones are
+// refused, but the stored ones still load and still close: when a human
+// recipient replies in the thread, when their linked task is settled, or when
+// the sender sends `resolves: <id>` once `defaultBy` has passed. A task linked
+// to a message (`messageId`) closes on the human's reply in the same way.
 
 export const ASK_VALUES = ['decide', 'fyi'];
-
-/** Longest `default` accepted. It is a one-line summary; the reasoning goes in the body. */
-const MAX_DEFAULT_LENGTH = 300;
 
 /** How far up a reply chain a human's reply looks for the question it answers. */
 const MAX_RESOLVE_DEPTH = 32;
@@ -165,45 +157,20 @@ export class MessageValidationError extends Error {
 	}
 }
 
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
-
-/**
- * The moment a `defaultBy` passes, in ms. A bare date runs to the end of that
- * day, UTC. NaN when it isn't an ISO date.
- */
-export function defaultDeadline(defaultBy) {
-	if (typeof defaultBy !== 'string' || !ISO_DATE.test(defaultBy.trim())) return Number.NaN;
-	const v = defaultBy.trim();
-	return Date.parse(v.length === 10 ? `${v}T23:59:59.999Z` : v);
-}
-
-/** True once a decide's `defaultBy` has passed and its default may go ahead. */
-export function isOverdue(msg, now = Date.now()) {
-	const deadline = defaultDeadline(msg?.defaultBy);
-	return Number.isFinite(deadline) && now > deadline;
-}
+const TASK_HOW_TO =
+	'Put it on their list instead: `assign_todo({ member, title, description, priority, default, defaultBy })`. `title` is the question on one line, `description` everything they need to answer it, `default` what you will do if they don\'t, and `defaultBy` the ISO date after which you go ahead. Their answer comes back to you as a message.';
 
 const ASK_HOW_TO = [
-	'Pick one:',
-	'- `ask: "decide"` — you need exactly one decision from them. Make the body standalone: what this is, where it lives (ticket path, file, message id, commit), what has happened so far, why it matters now, and the options. Also pass `default` (what you will do if they don\'t answer, one line) and `defaultBy` (ISO date, e.g. "2026-11-20", after which you go ahead with the default).',
-	'- `ask: "fyi"` — nothing is needed from them. It goes to their FYI digest, not their inbox. Send these sparingly; most status belongs in your own docs or with teammates.',
+	'Do you need something from them?',
+	`- Yes: it is a task, not a message. ${TASK_HOW_TO}`,
+	'- No: pass `ask: "fyi"`. It goes to their FYI digest, not their inbox. Send these sparingly; most status belongs in your own docs or with teammates.',
 	'Replies (`replyTo` set) need no `ask`, unless they add a human who was not on the parent message: that counts as starting a thread.',
 ].join('\n');
 
-const URGENT_HOW_TO =
-	'`urgent: true` pages the human\'s phone, so it goes only on an `ask: "decide"`, and only when the fix needs something only they can do or approve AND waiting until they next read their inbox would cause real harm (an outage, money, security, data loss, launch-day breakage). Otherwise send a plain decide.';
-
 export class FileMessagingAdapter {
-	/**
-	 * @param {string} teamDir
-	 * @param {{ push?: (msg: Object) => Promise<unknown> }} [options] — `push` is
-	 *   called after every send with the stored message; it pages the human
-	 *   when the message is an urgent decide (see push.mjs). Tests stub it.
-	 */
-	constructor(teamDir, { push } = {}) {
+	constructor(teamDir) {
 		this.teamDir = teamDir;
 		this.messagesDir = join(teamDir, 'messages');
-		this._push = push ?? ((msg) => notifyUrgent(teamDir, msg));
 	}
 
 	// ─── Paths ─────────────────────────────────────────────────────────────────
@@ -355,9 +322,8 @@ export class FileMessagingAdapter {
 	 * back in the inbox, dropped from archives. Here the reads, the change and
 	 * the writes run synchronously, so nothing in this process can interleave,
 	 * and the window against another process (a member's MCP server delivering
-	 * mail) is the few microseconds between a read and a rename. Closing that
-	 * too would mean a lock file, which this codebase deliberately does not
-	 * have.
+	 * mail) is the few microseconds between a read and a rename. (Todo lists
+	 * do take a lock file, tasks/store.mjs: a lost task is a lost question.)
 	 *
 	 * `change` gets the lists by kind and mutates them in place, returning the
 	 * kinds it changed; only those are written.
@@ -409,35 +375,38 @@ export class FileMessagingAdapter {
 	/**
 	 * Check the ask fields of an outgoing message and return the ones to store.
 	 * Throws a MessageValidationError that says how to fix the message.
+	 * `answersTask`: they asked for this, so it does not start a thread.
 	 */
-	async _checkAsk(op, msg, humans) {
+	async _checkAsk(op, msg, humans, { answersTask = false } = {}) {
 		const { from, to, cc, replyTo } = msg;
 		const fields = {
 			ask: msg.ask || undefined,
-			default: msg.default == null ? undefined : oneLine(msg.default) || undefined,
-			defaultBy: msg.defaultBy == null ? undefined : String(msg.defaultBy).trim() || undefined,
 			resolves: msg.resolves ? oneLine(msg.resolves) || undefined : undefined,
-			urgent: msg.urgent === true || msg.urgent === 'true' ? true : undefined,
 		};
 		// A human writes what they like, and their asks mean nothing to anyone.
-		if (humans.has(from)) {
-			return { ask: undefined, default: undefined, defaultBy: undefined, resolves: fields.resolves, urgent: undefined };
-		}
+		if (humans.has(from)) return { ask: undefined, resolves: fields.resolves };
 		const humanRecipients = [...new Set([...(to ?? []), ...(cc ?? [])])].filter((r) => humans.has(r));
 		const fail = (text) => {
 			throw new MessageValidationError(`${op}: ${text}`);
 		};
 
-		if (fields.ask !== undefined && !ASK_VALUES.includes(fields.ask)) {
-			fail(`ask must be "decide" or "fyi", not ${JSON.stringify(fields.ask)}.\n${ASK_HOW_TO}`);
+		if (fields.ask === 'decide') {
+			fail(`a question is a task now, not a message, so ask: "decide" is refused. ${TASK_HOW_TO} \`urgent: true\` there pages their phone.`);
+		}
+		if (fields.ask !== undefined && fields.ask !== 'fyi') {
+			fail(`ask must be "fyi" or left out, not ${JSON.stringify(fields.ask)}.\n${ASK_HOW_TO}`);
+		}
+		const taskOnly = ['default', 'defaultBy', 'urgent'].filter((key) => msg[key] != null && msg[key] !== false);
+		if (taskOnly.length > 0) {
+			fail(`${taskOnly.map((key) => `\`${key}\``).join(', ')} ${taskOnly.length === 1 ? 'belongs' : 'belong'} on a task, not a message. ${TASK_HOW_TO}`);
 		}
 		// A `resolves` threads under its question, so it is a reply too.
 		const parentId = replyTo || fields.resolves;
 		// Adding a human to an existing thread counts as starting one: a reply
 		// is exempt only for humans already on its parent (from, to or cc). A
 		// parent that can't be read leaves every human recipient new.
-		let newHumans = humanRecipients;
-		if (parentId) {
+		let newHumans = answersTask ? [] : humanRecipients;
+		if (parentId && newHumans.length > 0) {
 			const parent = await this._readRawMessage(parentId).catch(() => null);
 			const onParent = new Set(parent ? [parent.from, ...recipientsOf(parent)] : []);
 			newHumans = humanRecipients.filter((r) => !onParent.has(r));
@@ -446,38 +415,9 @@ export class FileMessagingAdapter {
 			const who = `${newHumans.join(', ')} ${newHumans.length === 1 ? 'is a human member' : 'are human members'}`;
 			fail(
 				parentId
-					? `${who} not on the message you are replying to. Adding a human to an existing thread counts as starting one, so this message must say what it wants from them (or leave them off).\n${ASK_HOW_TO}`
-					: `${who}, and a new message to a human must say what it wants from them.\n${ASK_HOW_TO}`,
+					? `${who} not on the message you are replying to. Adding a human to an existing thread counts as starting one, so this message must be an FYI to them (or leave them off).\n${ASK_HOW_TO}`
+					: `${who}, and the only thread you start with a human is an FYI.\n${ASK_HOW_TO}`,
 			);
-		}
-		if (fields.ask === 'decide') {
-			if (humanRecipients.length === 0) {
-				fail('ask: "decide" is for a question to a human member, and no recipient is human. Drop `ask` for mail between agents.');
-			}
-			if (!fields.default) {
-				fail('ask: "decide" needs `default`: one line saying what you will do if there is no answer. Silence means the default goes ahead, so nobody waits.');
-			}
-			if (fields.default.length > MAX_DEFAULT_LENGTH) {
-				fail(`\`default\` is ${fields.default.length} characters; keep it to one line (${MAX_DEFAULT_LENGTH} at most) and put the reasoning in the body.`);
-			}
-			if (!fields.defaultBy) {
-				fail('ask: "decide" needs `defaultBy`: an ISO date (e.g. "2026-11-20") after which the default goes ahead if there is no answer.');
-			}
-			const deadline = defaultDeadline(fields.defaultBy);
-			if (!Number.isFinite(deadline)) {
-				fail(`\`defaultBy\` must be an ISO date such as "2026-11-20" or "2026-11-20T17:00:00Z", not ${JSON.stringify(fields.defaultBy)}.`);
-			}
-			if (deadline <= Date.now()) {
-				fail(`\`defaultBy\` ${fields.defaultBy} has already passed. Give the human a real chance to answer: pick a date in the future.`);
-			}
-		} else if (fields.default !== undefined || fields.defaultBy !== undefined) {
-			fail('`default` and `defaultBy` only apply to ask: "decide". Drop them, or make this a decide.');
-		}
-		if (msg.urgent != null && msg.urgent !== false && !fields.urgent) {
-			fail(`urgent must be true or left out, not ${JSON.stringify(msg.urgent)}.\n${URGENT_HOW_TO}`);
-		}
-		if (fields.urgent && fields.ask !== 'decide') {
-			fail(`urgent: true needs ask: "decide"${fields.ask ? `, not ask: "${fields.ask}"` : ''}.\n${URGENT_HOW_TO}`);
 		}
 
 		if (fields.resolves !== undefined) {
@@ -519,44 +459,61 @@ export class FileMessagingAdapter {
 	}
 
 	/**
-	 * After a send: an explicit `resolves` closes its target; a human's reply
-	 * closes the nearest open decide up its thread that was put to them.
+	 * Close a stored decide because the task made from it was settled. A no-op
+	 * for any other message, or one already closed. `by` is the message that
+	 * says so; without one the decide records itself.
+	 *
+	 * @param {string} id
+	 * @param {{ from: string, by?: string, resolution: string }} how
 	 */
-	async _applyResolution(msg, humans) {
+	async closeDecide(id, { from, by, resolution }) {
+		const target = await this._readRawMessage(id).catch(() => null);
+		if (!target || target.ask !== 'decide' || target.resolvedBy || target.from !== from) return;
+		const humans = await this.humanMembers();
+		await this._resolve(target, by ?? id, resolution, humans);
+		// Put to several people, it was one question: settled for one is settled for all.
+		await closeLinkedTodos(this.teamDir, id, (item) => item.from === from);
+	}
+
+	/**
+	 * After a send: an explicit `resolves` closes its target. A human's reply
+	 * closes the nearest thing up its thread that was put to them: an open
+	 * decide with the tasks made from it, or their own tasks pointing at that
+	 * message, if the reply reaches whoever is waiting on them.
+	 *
+	 * `answersTask`: the reply is the answer to one task, which its adapter
+	 * removes. Other tasks may point at the same message and stay open; only
+	 * the decide that task was made from closes here.
+	 */
+	async _applyResolution(msg, humans, { answersTask = false } = {}) {
 		if (msg.resolves) {
 			const target = await this._readRawMessage(msg.resolves).catch(() => null);
 			if (target && target.ask === 'decide' && !target.resolvedBy) {
 				await this._resolve(target, msg.id, humans.has(msg.from) ? 'answered' : 'default-applied', humans);
+				await closeLinkedTodos(this.teamDir, target.id, (item) => item.from === target.from);
 			}
 			return;
 		}
 		if (!humans.has(msg.from) || !msg.replyTo) return;
+		const reached = new Set(recipientsOf(msg));
 		const seen = new Set();
 		let cur = msg.replyTo;
 		for (let i = 0; cur && i < MAX_RESOLVE_DEPTH && !seen.has(cur); i++) {
 			seen.add(cur);
 			const node = await this._readRawMessage(cur).catch(() => null);
 			if (!node) return;
-			if (node.ask === 'decide' && !node.resolvedBy && !node.supersededBy && recipientsOf(node).includes(msg.from)) {
-				await this._resolve(node, msg.id, 'answered', humans);
-				return;
-			}
+			const isOpenDecide =
+				node.ask === 'decide' && !node.resolvedBy && !node.supersededBy && recipientsOf(node).includes(msg.from);
+			if (isOpenDecide) await this._resolve(node, msg.id, 'answered', humans);
+			else if (answersTask) return;
+			const closed = await closeLinkedTodos(
+				this.teamDir,
+				node.id,
+				(item, owner) =>
+					(isOpenDecide && item.from === node.from) || (owner === msg.from && reached.has(item.from)),
+			);
+			if (isOpenDecide || closed.length > 0) return;
 			cur = node.replyTo;
-		}
-	}
-
-	/**
-	 * Page the human about an urgent decide put to them. The message is already
-	 * stored and delivered, so a failure here is logged by the notifier and
-	 * never fails the send.
-	 */
-	async _pushIfUrgent(msg, humans) {
-		if (!msg.urgent || msg.ask !== 'decide') return;
-		if (!recipientsOf(msg).some((r) => humans.has(r))) return;
-		try {
-			await this._push(msg);
-		} catch {
-			/* the notifier logs its own failures */
 		}
 	}
 
@@ -567,7 +524,13 @@ export class FileMessagingAdapter {
 		return summaries.length > 0;
 	}
 
-	async sendMessage(args) {
+	/**
+	 * @param {Object} args
+	 * @param {{ answersTask?: boolean }} [context] — for callers inside teamos,
+	 *   never from tool input: this is the answer to a task the recipient
+	 *   assigned, so it is a reply even with no message to reply to.
+	 */
+	async sendMessage(args, { answersTask = false } = {}) {
 		const { from, to, cc, subject, body, projectCode } = args;
 		let { replyTo } = args;
 		if (!from) throw new Error('sendMessage: from is required');
@@ -577,7 +540,7 @@ export class FileMessagingAdapter {
 		await this._validateParties('sendMessage', from, to, cc);
 		await this._refuseSystemParties('sendMessage', from, to, cc);
 		const humans = await this.humanMembers();
-		const ask = await this._checkAsk('sendMessage', { ...args, replyTo }, humans);
+		const ask = await this._checkAsk('sendMessage', { ...args, replyTo }, humans, { answersTask });
 		const effort = this._checkEffort('sendMessage', from, args.effort, humans);
 		// A resolution threads under the question it closes.
 		if (ask.resolves && !replyTo) replyTo = ask.resolves;
@@ -614,8 +577,7 @@ export class FileMessagingAdapter {
 
 		const sent = { id, from, to, cc, replyTo, ...ask };
 		await this._deliver(sent, humans);
-		await this._applyResolution(sent, humans);
-		await this._pushIfUrgent({ ...sent, subject: derivedSubject }, humans);
+		await this._applyResolution(sent, humans, { answersTask });
 
 		return { id, sentAt };
 	}
@@ -727,6 +689,10 @@ export class FileMessagingAdapter {
 		for (const prev of predecessors) {
 			const updated = { ...prev, supersededBy: id };
 			await writeFile(this._messagePath(prev.id), serializeMessage(updated), 'utf-8');
+			// Replacing an old-style question withdraws it. Any other message a
+			// task points at has a newer version, so the task points at that.
+			if (prev.ask === 'decide') await closeLinkedTodos(this.teamDir, prev.id, (item) => item.from === from);
+			else await relinkTodos(this.teamDir, prev.id, id);
 			for (const recipient of recipientsOf(prev)) {
 				const removed = await this._removeFromMailbox(recipient, 'inbox', prev.id);
 				if (removed) unreadRemoved++;
@@ -736,7 +702,6 @@ export class FileMessagingAdapter {
 
 		// Deliver the new message normally.
 		await this._deliver({ id, from, to, cc, ...ask }, humans);
-		await this._pushIfUrgent({ id, from, to, cc, subject: derivedSubject, ...ask }, humans);
 
 		return { id, sentAt, supersededIds: [...supersedes], unreadRemoved, alreadyDelivered: stillReachable.length };
 	}

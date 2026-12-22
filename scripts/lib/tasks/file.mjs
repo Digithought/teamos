@@ -1,7 +1,12 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { isEffort, optionalEffort, patchEffort } from '../effort.mjs';
+import { withLock } from '../lock.mjs';
+import { FileMessagingAdapter } from '../messaging/file.mjs';
+import { notifyUrgent } from '../messaging/push.mjs';
 import { PRIORITY_ORDER } from '../scheduler.mjs';
+import { checkDefault, isOverdue, oneLine } from './deadline.mjs';
+import { lockPath, membersWithLists, mutateTodos, readTodos } from './store.mjs';
 
 /**
  * File-based tasks adapter.
@@ -10,6 +15,13 @@ import { PRIORITY_ORDER } from '../scheduler.mjs';
  *   - One file per member at team/members/<name>/todo.json
  *   - Stores only open items (completion removes the item)
  *   - Opaque ids shaped `<isoTimestamp>-<4charRand>` (matches message ids)
+ *   - An item with `from` was assigned by another member: finishing it sends
+ *     them an answer, and only they can withdraw it
+ *
+ * Every change goes through `mutateTodos` (store.mjs), which locks the file
+ * across processes. Sending a message can itself close linked tasks, so it is
+ * never done while holding that lock; `_claim` keeps two processes from
+ * settling the same assigned item at once.
  *
  * Agents never touch this file directly — they go through the MCP tools
  * wired up in scripts/lib/messaging/mcp-server.mjs. The runner reads it
@@ -37,54 +49,94 @@ function sanitizeItem(item) {
 	if (typeof item.notes === 'string' && item.notes) out.notes = item.notes;
 	if (typeof item.projectCode === 'string' && item.projectCode) out.projectCode = item.projectCode;
 	if (isEffort(item.effort)) out.effort = item.effort;
+	for (const key of ['createdAt', 'from', 'messageId', 'default', 'defaultBy']) {
+		if (typeof item[key] === 'string' && item[key]) out[key] = item[key];
+	}
+	if (item.urgent === true) out.urgent = true;
 	return out;
 }
 
+/** Set when an item is assigned, and never changed after: they are the question as it was put. */
+const FIXED_FIELDS = ['from', 'createdAt', 'messageId', 'default', 'defaultBy', 'urgent'];
+
+export const CLOSE_OUTCOMES = ['answered', 'default-applied', 'withdrawn'];
+
+/** The caller's mistake. `status` lets the dashboard answer with the right HTTP code. */
+export class TaskError extends Error {
+	constructor(message, status = 400) {
+		super(message);
+		this.name = 'TaskError';
+		this.status = status;
+	}
+}
+
+function fail(message, status) {
+	throw new TaskError(message, status);
+}
+
+const optionalLine = (value) => (value == null ? undefined : oneLine(value) || undefined);
+
+const HUMAN_HOW_TO =
+	'A task for a human is one question that stands on its own: say what this is, where it lives (ticket path, file, message id, commit), what has happened so far, why it matters now, and the options.';
+
+const URGENT_HOW_TO =
+	"`urgent: true` pages the human's phone. Use it only when the fix needs something only they can do or approve AND waiting until they next look at their tasks would cause real harm (an outage, money, security, data loss, launch-day breakage).";
+
 export class FileTasksAdapter {
-	constructor(teamDir) {
+	/**
+	 * @param {string} teamDir
+	 * @param {{ messaging?: Object, push?: (msg: Object) => Promise<unknown> }} [options] —
+	 *   `messaging` carries answers and notes to the other member; `push` pages
+	 *   the human about an urgent task (see push.mjs). Tests stub them.
+	 */
+	constructor(teamDir, { messaging, push } = {}) {
 		this.teamDir = teamDir;
+		this.messaging = messaging ?? new FileMessagingAdapter(teamDir);
+		this._push = push ?? ((msg) => notifyUrgent(teamDir, msg));
 	}
 
-	_todoPath(member) {
-		return join(this.teamDir, 'members', member, 'todo.json');
-	}
-
-	async _readItems(member) {
-		try {
-			const raw = await readFile(this._todoPath(member), 'utf-8');
-			const data = JSON.parse(raw);
-			return Array.isArray(data.items) ? data.items : [];
-		} catch {
-			return [];
-		}
-	}
-
-	/**
-	 * `ensured: true` means the caller already created the directory, so this
-	 * write is a single syscall with nothing awaited between the read that
-	 * produced `items` and the write that persists them — see `addTodo`.
-	 */
-	async _writeItems(member, items, { ensured = false } = {}) {
-		const path = this._todoPath(member);
-		if (!ensured) await mkdir(dirname(path), { recursive: true });
-		await writeFile(path, `${JSON.stringify({ items }, null, '\t')}\n`, 'utf-8');
-	}
-
-	/**
-	 * Load items and normalize them: assign ids to any legacy items that
-	 * lack one. If any ids were backfilled, persist the file so subsequent
-	 * calls see the same ids.
-	 */
+	/** Load items, giving any legacy item without an id one that sticks. */
 	async _loadNormalized(member) {
-		const raw = await this._readItems(member);
-		let mutated = false;
-		const items = raw.map((item) => {
-			if (typeof item.id === 'string' && item.id) return item;
-			mutated = true;
-			return { id: makeTodoId(), ...item };
+		const items = await readTodos(this.teamDir, member);
+		if (items.every((item) => typeof item.id === 'string' && item.id)) return items;
+		return mutateTodos(this.teamDir, member, (current) => {
+			current.forEach((item, idx) => {
+				if (!(typeof item.id === 'string' && item.id)) current[idx] = { ...item, id: makeTodoId() };
+			});
+			return [...current];
 		});
-		if (mutated) await this._writeItems(member, items);
-		return items;
+	}
+
+	async _find(op, member, id) {
+		if (!id) fail(`${op}: id is required`);
+		const item = (await this._loadNormalized(member)).find((i) => i.id === id);
+		if (!item) fail(`${op}: ${id} is not in ${member}'s todo list`, 404);
+		return item;
+	}
+
+	/** Remove an item; false when something else already did. */
+	async _remove(member, id) {
+		return mutateTodos(this.teamDir, member, (items) => {
+			const idx = items.findIndex((i) => i.id === id);
+			if (idx === -1) return false;
+			items.splice(idx, 1);
+			return true;
+		});
+	}
+
+	/** One process at a time settles an assigned item, so its asker hears once. */
+	_claim(id, fn) {
+		return withLock(lockPath(this.teamDir, `settle-${id.replace(/[^A-Za-z0-9._-]/g, '_')}`), fn);
+	}
+
+	/** members.json entries by name. */
+	async _roster() {
+		try {
+			const { members } = JSON.parse(await readFile(join(this.teamDir, 'members.json'), 'utf-8'));
+			return new Map((members ?? []).filter((m) => typeof m?.name === 'string').map((m) => [m.name, m]));
+		} catch {
+			return new Map();
+		}
 	}
 
 	async listTodos(member) {
@@ -106,23 +158,12 @@ export class FileTasksAdapter {
 
 	async addTodo(member, input) {
 		if (!input || typeof input.title !== 'string' || !input.title.trim()) {
-			throw new Error('add_todo: title is required');
+			fail('add_todo: title is required');
 		}
 		if (!isValidPriority(input.priority)) {
-			throw new Error(`add_todo: priority must be one of ${PRIORITY_ORDER.join(', ')}`);
+			fail(`add_todo: priority must be one of ${PRIORITY_ORDER.join(', ')}`);
 		}
 		const effort = optionalEffort(input.effort, 'add_todo');
-		// A chat instance of this member can be adding a todo while a cycle of
-		// the same member is adding one. Claude's file tools catch that for
-		// `state.md` and `profile.md` (an Edit whose `old_string` moved is
-		// rejected) but they never see this file — it is reached only through
-		// the MCP tools, which read and write it wholesale. Appends are the
-		// case worth protecting and the cheap fix covers them: validate first,
-		// create the directory first, then read and write back-to-back with
-		// nothing awaited in between, so the loser of a race is a lost append
-		// only if the two writes interleave within a single tick. A real
-		// compare-and-swap would cost far more than the remaining window is
-		// worth; see teamos/docs/chat.md.
 		const item = sanitizeItem({
 			id: makeTodoId(),
 			title: input.title.trim(),
@@ -132,26 +173,32 @@ export class FileTasksAdapter {
 			projectCode: input.projectCode,
 			status: input.status === 'blocked' ? 'blocked' : undefined,
 			effort,
+			createdAt: new Date().toISOString(),
 		});
-		await mkdir(dirname(this._todoPath(member)), { recursive: true });
-		const items = await this._loadNormalized(member);
-		items.push(item);
-		await this._writeItems(member, items, { ensured: true });
+		await mutateTodos(this.teamDir, member, (items) => void items.push(item));
 		return { id: item.id };
 	}
 
 	async updateTodo(member, id, patch) {
-		if (!id) throw new Error('update_todo: id is required');
-		const items = await this._loadNormalized(member);
-		const idx = items.findIndex((i) => i.id === id);
-		if (idx === -1) throw new Error(`update_todo: ${id} is not in ${member}'s todo list`);
+		if (!id) fail('update_todo: id is required');
+		const fixed = FIXED_FIELDS.filter((key) => patch[key] !== undefined);
+		if (fixed.length > 0) fail(`update_todo: ${fixed.join(', ')} can't be changed after the item is created`);
+		await mutateTodos(this.teamDir, member, (items) => {
+			const idx = items.findIndex((i) => i.id === id);
+			if (idx === -1) fail(`update_todo: ${id} is not in ${member}'s todo list`, 404);
+			items[idx] = this._patched(items[idx], patch);
+		});
+	}
 
-		const current = items[idx];
+	_patched(current, patch) {
+		if (current.from && (patch.title !== undefined || patch.description !== undefined)) {
+			fail(`update_todo: ${current.from} assigned this item, so its title and description are theirs. You can change its priority, status or notes.`);
+		}
 		const next = { ...current };
 
 		if (patch.title !== undefined) {
 			if (typeof patch.title !== 'string' || !patch.title.trim()) {
-				throw new Error('update_todo: title cannot be empty');
+				fail('update_todo: title cannot be empty');
 			}
 			next.title = patch.title.trim();
 		}
@@ -161,7 +208,7 @@ export class FileTasksAdapter {
 		}
 		if (patch.priority !== undefined) {
 			if (!isValidPriority(patch.priority)) {
-				throw new Error(`update_todo: priority must be one of ${PRIORITY_ORDER.join(', ')}`);
+				fail(`update_todo: priority must be one of ${PRIORITY_ORDER.join(', ')}`);
 			}
 			next.priority = patch.priority;
 		}
@@ -176,25 +223,210 @@ export class FileTasksAdapter {
 		if (patch.status !== undefined) {
 			if (patch.status === null) next.status = undefined;
 			else if (patch.status === 'blocked') next.status = 'blocked';
-			else throw new Error('update_todo: status must be "blocked" or null');
+			else fail('update_todo: status must be "blocked" or null');
 		}
 		patchEffort(next, patch.effort, 'update_todo');
-
-		items[idx] = next;
-		await this._writeItems(member, items);
+		return next;
 	}
 
-	async completeTodo(member, id) {
-		if (!id) throw new Error('complete_todo: id is required');
-		const items = await this._loadNormalized(member);
-		const idx = items.findIndex((i) => i.id === id);
-		if (idx === -1) throw new Error(`complete_todo: ${id} is not in ${member}'s todo list`);
-		items.splice(idx, 1);
-		await this._writeItems(member, items);
+	/** Drop a member's own item without finishing it. An assigned one needs an answer instead. */
+	async removeTodo(member, id) {
+		const item = await this._find('remove_todo', member, id);
+		if (item.from) fail(`remove_todo: ${item.from} is waiting on this item. Complete it with an answer, even if the answer is no.`);
+		await this._remove(member, id);
+	}
+
+	/**
+	 * Finish an item. An assigned one needs `answer`, which goes to its asker
+	 * as a message first; the item is removed only once that has been sent, so
+	 * a failure can't lose the answer.
+	 *
+	 * @param {string} member
+	 * @param {string} id
+	 * @param {{ answer?: string, by?: string }} [options] — `by`: who is
+	 *   completing it, when that may not be `member` (the clerk tidies other
+	 *   lists). Nobody answers for someone else.
+	 * @returns {Promise<{ messageId?: string }>} the answer's message id, if one was sent
+	 */
+	async completeTodo(member, id, { answer, by = member } = {}) {
+		if (!(await this._find('complete_todo', member, id)).from) {
+			await this._remove(member, id);
+			return {};
+		}
+		return this._claim(id, async () => {
+			const item = await this._find('complete_todo', member, id);
+			if (by !== member) fail(`complete_todo: ${item.from} asked ${member} for this, so only ${member} can answer it`, 403);
+			const text = typeof answer === 'string' ? answer.trim() : '';
+			if (!text) {
+				fail(`complete_todo: ${item.from} assigned this item and is waiting on it. Pass \`answer\`: it is sent to them as a message, then the item is removed.`);
+			}
+			// An asker who has left the team can't be told, and shouldn't pin the item here for ever.
+			const sent = (await this._roster()).has(item.from) ? await this._sendAnswer(member, item, text) : null;
+			// Answering an old decide closes its tasks too, so this may be gone already.
+			await this._remove(member, id);
+			return sent ? { messageId: sent.id } : {};
+		});
+	}
+
+	async _sendAnswer(member, item, text) {
+		const footer = [`Answers the task "${item.title}" (${item.id}).`];
+		if (item.default) footer.push(`Its default was: ${item.default}`);
+		const replyTo = await this._existingMessage(item.messageId);
+		return this.messaging.sendMessage(
+			{
+				from: member,
+				to: [item.from],
+				replyTo,
+				subject: replyTo ? undefined : `Answer: ${item.title}`,
+				body: `${text}\n\n---\n${footer.join(' ')}`,
+				projectCode: item.projectCode,
+			},
+			// They asked, so this is a reply even when no message started it.
+			{ answersTask: true },
+		);
+	}
+
+	/** `id` when that message can still be read. A reply to a deleted one would dangle. */
+	async _existingMessage(id) {
+		if (!id) return undefined;
+		return this.messaging.readMessage(id, { inlineParent: false }).then(
+			() => id,
+			() => undefined,
+		);
+	}
+
+	/**
+	 * Put a task on another member's list.
+	 *
+	 * @param {string} from — the caller, never taken from tool input
+	 * @param {Object} input
+	 */
+	async assignTodo(from, input) {
+		const op = 'assign_todo';
+		const { member, priority } = input ?? {};
+		const title = optionalLine(input?.title);
+		const description = typeof input?.description === 'string' && input.description.trim() ? input.description.trim() : undefined;
+		const messageId = optionalLine(input?.messageId);
+		const question = { default: optionalLine(input?.default), defaultBy: optionalLine(input?.defaultBy) };
+
+		const roster = await this._roster();
+		const named = (role, name) => {
+			const found = roster.get(name);
+			if (found) return found;
+			const close = [...roster.keys()].find((n) => n.toLowerCase() === String(name ?? '').toLowerCase());
+			return fail(`${op}: ${role} ${JSON.stringify(name ?? null)} is not in members.json${close ? `; did you mean "${close}"?` : ` (known: ${[...roster.keys()].join(', ')})`}`);
+		};
+		const asker = named('the caller', from);
+		const target = named('member', member);
+		if (asker.type === 'system') fail(`${op}: ${from} is a system member and assigns nothing`, 403);
+		if (target.type === 'system') fail(`${op}: ${member} is a system member and reads nothing. Ask someone who can act.`);
+		if (from === member) fail(`${op}: that is your own list; use add_todo`);
+
+		if (!title) fail(`${op}: title is required: one line, readable on its own in a list`);
+		if (!isValidPriority(priority)) fail(`${op}: priority must be one of ${PRIORITY_ORDER.join(', ')}`);
+		if (!description && !messageId) {
+			fail(`${op}: say what you need in \`description\`, or pass the \`messageId\` of the message that does.${target.type === 'human' ? ` ${HUMAN_HOW_TO}` : ''}`);
+		}
+		if (messageId && !(/^[\w.-]+$/.test(messageId) && (await this._existingMessage(messageId)))) {
+			fail(`${op}: message ${messageId} not found`);
+		}
+		const isHuman = target.type === 'human';
+		if (isHuman || question.default || question.defaultBy) {
+			checkDefault(question, isHuman ? `a task for ${member}, a human member,` : 'a task with a default', (text) =>
+				fail(`${op}: ${text}${isHuman ? `\n${HUMAN_HOW_TO}` : ''}`),
+			);
+		}
+		if (input.urgent != null && typeof input.urgent !== 'boolean') fail(`${op}: urgent must be true or left out. ${URGENT_HOW_TO}`);
+		if (input.urgent && !isHuman) fail(`${op}: urgent is only for a human member. ${URGENT_HOW_TO} For ${member}, use priority "pressing".`);
+
+		const item = sanitizeItem({
+			id: makeTodoId(),
+			title,
+			priority,
+			description,
+			projectCode: optionalLine(input.projectCode),
+			createdAt: new Date().toISOString(),
+			from,
+			messageId,
+			...question,
+			urgent: input.urgent,
+		});
+		await mutateTodos(this.teamDir, member, (items) => void items.push(item));
+		if (item.urgent) {
+			// The task is stored; a failed page is logged by the notifier and must not undo it.
+			await Promise.resolve(this._push({ id: item.id, from, to: [member], subject: title, ask: 'decide', urgent: true })).catch(() => {});
+		}
+		return { id: item.id };
+	}
+
+	/**
+	 * Open items `from` has put on other members' lists: overdue first, then
+	 * the soonest default, then the oldest.
+	 */
+	async listAssignedTodos(from) {
+		const out = [];
+		for (const member of await membersWithLists(this.teamDir)) {
+			if (member === from) continue;
+			for (const item of await this._loadNormalized(member)) {
+				if (item.from === from) out.push({ member, ...item, overdue: isOverdue(item) });
+			}
+		}
+		// Compared as plain strings: ISO dates sort in time order, and '~' after all of them.
+		const key = (i) => `${i.overdue ? 0 : 1} ${i.defaultBy ?? '~'} ${i.createdAt ?? ''}`;
+		return out.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+	}
+
+	/**
+	 * The asker closes an item they assigned. Its owner is told when that
+	 * changes something for them: a default went ahead, or the question was
+	 * withdrawn with a reason. An `answered` one they settled themselves.
+	 *
+	 * @param {string} from — the caller, never taken from tool input
+	 * @param {{ member: string, id: string, outcome: string, note?: string }} input
+	 * @returns {Promise<{ messageId?: string }>} the note's message id, if one was sent
+	 */
+	async closeAssignedTodo(from, { member, id, outcome, note } = {}) {
+		const op = 'close_assigned_todo';
+		if (!CLOSE_OUTCOMES.includes(outcome)) fail(`${op}: outcome must be one of ${CLOSE_OUTCOMES.join(', ')}`);
+		if (!member || !(await membersWithLists(this.teamDir)).includes(member)) fail(`${op}: ${JSON.stringify(member ?? null)} is not a member with a todo list`);
+		await this._find(op, member, id);
+		return this._claim(id, async () => {
+			const item = await this._find(op, member, id);
+			if (item.from !== from) {
+				fail(`${op}: ${item.from ? `${item.from} assigned` : 'nobody assigned'} ${id}, so ${from} can't close it`, 403);
+			}
+			const text = typeof note === 'string' ? note.trim() : '';
+			if (outcome === 'default-applied') {
+				if (!item.default) fail(`${op}: this item has no default to apply`);
+				if (!isOverdue(item)) {
+					fail(`${op}: the default is not due until after ${item.defaultBy}. Wait for an answer until then, or close it as "withdrawn" if the question is moot.`);
+				}
+				if (!text) fail(`${op}: \`note\` is required: tell ${member} what you did`);
+			}
+
+			let sent = null;
+			if (text && outcome !== 'answered') {
+				const verb = outcome === 'default-applied' ? 'Default applied' : 'Withdrawn';
+				const isHuman = (await this._roster()).get(member)?.type === 'human';
+				sent = await this.messaging.sendMessage({
+					from,
+					to: [member],
+					replyTo: await this._existingMessage(item.messageId),
+					subject: `${verb}: ${item.title}`,
+					body: `${text}\n\n---\nCloses the task "${item.title}" (${item.id}).${item.default ? ` Its default was: ${item.default}` : ''}`,
+					projectCode: item.projectCode,
+					ask: isHuman ? 'fyi' : undefined,
+				});
+			}
+			// A question from before tasks is also an open `decide` message; close both.
+			if (item.messageId) await this.messaging.closeDecide?.(item.messageId, { from, by: sent?.id, resolution: outcome });
+			await this._remove(member, id);
+			return sent ? { messageId: sent.id } : {};
+		});
 	}
 
 	async hasActionableTodos(member, priority) {
-		const items = await this._readItems(member);
+		const items = await readTodos(this.teamDir, member);
 		const ceiling = PRIORITY_ORDER.indexOf(priority);
 		if (ceiling < 0) return false;
 		return items.some((i) => i.status !== 'blocked' && PRIORITY_ORDER.indexOf(i.priority) <= ceiling);

@@ -2,22 +2,22 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } fr
 import { join } from 'node:path';
 
 /**
- * Phone push for urgent decides.
+ * Phone push for urgent questions.
  *
- * When a message puts an `ask: decide` with `urgent: true` to the human named
- * by TEAMOS_PUSH_MEMBER (default "Nate"), send one ntfy notification: an HTTP
+ * When a task with `urgent: true` is assigned to the human named by
+ * TEAMOS_PUSH_MEMBER (default "Nate"), send one ntfy notification: an HTTP
  * POST to the topic URL held in the file named by TEAMOS_PUSH_URL_FILE. The
- * body is the subject alone (never the message body), with a click link to
- * the dashboard's Needs-you view when TEAMOS_DASHBOARD_URL is set.
+ * body is the title alone (never the description), with a click link to the
+ * dashboard's My tasks view when TEAMOS_DASHBOARD_URL is set.
  *
  * The topic URL is a secret: it is read at send time, used for the request,
  * and never logged, stored or put on a command line. Outcomes go to
- * team/.logs/push.log as `<time> <outcome> <message id>`.
+ * team/.logs/push.log as `<time> <outcome> <task id>`.
  *
  * At most RATE_LIMIT pushes per RATE_WINDOW_MS, counted in
  * team/.logs/push/state.json so the MCP servers, chat sessions and dashboard
  * (each its own process) share one budget. Excess pushes are logged and
- * dropped: the decide still waits in the human's Needs-you view.
+ * dropped: the task still waits in the human's list.
  */
 
 export const RATE_LIMIT = 6;
@@ -48,7 +48,8 @@ function writeState(path, state) {
 }
 
 /**
- * Page the push member about `msg` if it is an urgent decide put to them.
+ * Page the push member about `msg`, an urgent question put to them, given in
+ * the shape of the message it once was (`subject`, `ask: 'decide'`, `to`).
  * Never throws. Returns the outcome, for tests and callers that care:
  * 'skipped' (not for push), 'unconfigured', 'rate-limited', 'sent' or 'failed'.
  *
@@ -89,7 +90,7 @@ export async function notifyUrgent(teamDir, msg, { env = process.env, fetchImpl 
 		}
 	}
 	if (!/^https?:\/\/\S+$/.test(url)) {
-		// Say so once, not on every urgent decide, until a URL turns up.
+		// Say so once, not on every urgent task, until a URL turns up.
 		if (!state.unconfigured) {
 			log(file ? 'unconfigured (push URL file missing, unreadable or not a URL)' : 'unconfigured (TEAMOS_PUSH_URL_FILE not set)');
 			writeState(statePath, { ...state, unconfigured: true });
@@ -108,7 +109,7 @@ export async function notifyUrgent(teamDir, msg, { env = process.env, fetchImpl 
 
 	const headers = { 'Content-Type': 'text/plain; charset=utf-8', Title: 'Urgent: a decision needs you', Priority: 'high' };
 	const dashboard = (env.TEAMOS_DASHBOARD_URL || '').trim().replace(/\/+$/, '');
-	if (/^https?:\/\/\S+$/.test(dashboard)) headers.Click = `${dashboard}/#/needs`;
+	if (/^https?:\/\/\S+$/.test(dashboard)) headers.Click = `${dashboard}/#/tasks`;
 
 	try {
 		const res = await fetchImpl(url, {

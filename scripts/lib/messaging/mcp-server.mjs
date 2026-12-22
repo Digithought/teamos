@@ -25,6 +25,8 @@
  * only name that member, except that the clerk may work on other members'
  * lists. Interactive sessions without it act as any member by passing
  * `member`. No call may send as a human or system member. See checkIdentity().
+ * In assign_todo and close_assigned_todo `member` is whose list the task is
+ * on, so an interactive session says who it is with `as`. See resolveAsker().
  */
 
 import { readFile } from 'node:fs/promises';
@@ -33,7 +35,7 @@ import { createInterface } from 'node:readline';
 import { loadConfig } from '../config.mjs';
 import { EFFORT_LEVELS } from '../effort.mjs';
 import { FileScheduleAdapter } from '../schedule/file.mjs';
-import { FileTasksAdapter } from '../tasks/file.mjs';
+import { CLOSE_OUTCOMES, FileTasksAdapter } from '../tasks/file.mjs';
 import { FileTriggersAdapter } from '../triggers/file.mjs';
 import { FileWatchesAdapter } from '../watches/file.mjs';
 import { FileMessagingAdapter } from './file.mjs';
@@ -67,6 +69,8 @@ const CROSS_MEMBER_AGENTS = new Set(['clerk']);
 // agent may use these as anyone but itself.
 const MAILBOX_TOOLS = new Set(['send_message', 'supersede_message', 'archive_message', 'unarchive_message']);
 const SENDING_TOOLS = new Set(['send_message', 'supersede_message']);
+// Tools whose `member` is whose list a task is on, not who is calling.
+const ASKER_TOOLS = new Set(['assign_todo', 'close_assigned_todo']);
 
 /**
  * Members no agent may send as, lowercased, by type: human members (plus
@@ -101,6 +105,7 @@ async function hostOnlyMembers() {
  * honoured, as before, for everything but sending as a human.
  */
 async function checkIdentity(tool, args) {
+	if (ASKER_TOOLS.has(tool)) return; // `member` is the other side: see resolveAsker()
 	const claimed = args && args.member;
 	if (envMemberName && claimed && claimed !== envMemberName) {
 		if (!CROSS_MEMBER_AGENTS.has(envMemberName) || MAILBOX_TOOLS.has(tool)) {
@@ -120,6 +125,23 @@ async function checkIdentity(tool, args) {
 			throw { code: -32602, message: `Agents can't send as ${sender}, a system member only the host writes as. Send as yourself.` };
 		}
 	}
+}
+
+/**
+ * Who is calling assign_todo or close_assigned_todo, where `member` names the
+ * other side. Assigning speaks for the caller, so the sending rules apply.
+ */
+async function resolveAsker(args) {
+	if (envMemberName && args.as && args.as !== envMemberName) {
+		throw { code: -32602, message: `You are ${envMemberName}; \`as: ${JSON.stringify(args.as)}\` is refused. Omit \`as\`.` };
+	}
+	const asker = envMemberName || args.as;
+	if (!asker) {
+		throw { code: -32602, message: 'Missing identity: pass `as: "<your member name>"`, or set TEAMOS_MEMBER_NAME in the environment. `member` is whose list the task is on.' };
+	}
+	const kind = (await hostOnlyMembers()).get(String(asker).toLowerCase());
+	if (kind) throw { code: -32602, message: `Agents can't act as ${asker}, a ${kind} member. Assign as yourself.` };
+	return asker;
 }
 
 const messagingAdapterName = process.env.TEAMOS_MESSAGING_ADAPTER || 'file';
@@ -145,7 +167,7 @@ function makeMessagingAdapter(name) {
 function makeTasksAdapter(name) {
 	switch (name) {
 		case 'file':
-			return new FileTasksAdapter(teamDir);
+			return new FileTasksAdapter(teamDir, { messaging: adapter });
 		default:
 			process.stderr.write(`[mcp-server] Unknown tasks adapter: ${name}\n`);
 			process.exit(1);
@@ -219,11 +241,23 @@ const MESSAGE_EFFORT_PROP = {
 		'Human senders only (refused from an agent): the reasoning effort of the recipient cycle that handles this message.',
 };
 
+const ASK_PROP = {
+	type: 'string',
+	enum: ['fyi'],
+	description:
+		'Required when you start a new thread (no replyTo) with a human member in to/cc, or reply adding a human who was not on the parent; other replies need none. "fyi": no attention needed; it goes to their FYI digest, not their inbox. Send these sparingly. A question for a human is not a message: use assign_todo.',
+};
+
+const AS_PROP = {
+	type: 'string',
+	description: 'Your own member name. Omit it: it defaults to you. Only an interactive session with no fixed identity needs it.',
+};
+
 const BASE_TOOLS = [
 	{
 		name: 'send_message',
 		description:
-			'Send a message to one or more team members. Behaves like email: targets multiple parties, carries a subject, can reference a preceding message via replyTo. Cost scales with length × recipients — keep messages tight, especially on broad threads. Before composing to a recipient set you have already messaged this cycle, call list_sent({ to: [...] }) and prefer supersede_message to consolidate over stacking another message on the same topic. A new thread to a human member must carry ask ("decide" with default + defaultBy, or "fyi"); see teamos/docs/messages.md.',
+			'Send a message to one or more team members. Behaves like email: targets multiple parties, carries a subject, can reference a preceding message via replyTo. Cost scales with length × recipients — keep messages tight, especially on broad threads. Before composing to a recipient set you have already messaged this cycle, call list_sent({ to: [...] }) and prefer supersede_message to consolidate over stacking another message on the same topic. A message is discussion or news. If you need something from someone, use assign_todo instead. A new thread to a human member must carry ask: "fyi"; see teamos/docs/messages.md.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -238,30 +272,11 @@ const BASE_TOOLS = [
 				replyTo: { type: 'string', description: 'Optional id of the message being replied to' },
 				projectCode: { type: 'string', description: 'Optional project tag for filtering/grouping' },
 				effort: MESSAGE_EFFORT_PROP,
-				ask: {
-					type: 'string',
-					enum: ['decide', 'fyi'],
-					description:
-						'What a message to a human member wants from them. Required when you start a new thread (no replyTo) with a human in to/cc, or reply adding a human who was not on the parent; other replies need none. "decide": exactly one standalone question, with default + defaultBy. "fyi": no attention needed; it goes to their FYI digest, not their inbox. Send fyi sparingly.',
-				},
-				default: {
-					type: 'string',
-					description: 'ask "decide" only (required there): one line saying what you will do if the human does not answer.',
-				},
-				defaultBy: {
-					type: 'string',
-					description:
-						'ask "decide" only (required there): ISO date (e.g. "2026-11-20") after which you go ahead with the default if there is no answer. A bare date runs to the end of that day, UTC.',
-				},
-				urgent: {
-					type: 'boolean',
-					description:
-						'ask "decide" only: pages the human\'s phone. Set it only when the fix needs something only they can do or approve AND waiting until they next read their inbox would cause real harm (outage, money, security, data loss, launch-day breakage). Otherwise leave it out.',
-				},
+				ask: ASK_PROP,
 				resolves: {
 					type: 'string',
 					description:
-						'Id of a "decide" you sent whose defaultBy has passed with no answer: this message says you applied the default and closes it. It threads under the question and is filed to the human\'s archives, not their inbox.',
+						'Only for an old-style ask: "decide" message you sent (questions are tasks now; close those with close_assigned_todo) whose defaultBy has passed with no answer: this message says you applied the default and closes it.',
 				},
 			},
 			required: ['to', 'body'],
@@ -299,26 +314,7 @@ const BASE_TOOLS = [
 				},
 				projectCode: { type: 'string', description: 'Optional project tag.' },
 				effort: MESSAGE_EFFORT_PROP,
-				ask: {
-					type: 'string',
-					enum: ['decide', 'fyi'],
-					description:
-						'What a message to a human member wants from them. Required when you start a new thread (no replyTo) with a human in to/cc, or reply adding a human who was not on the parent; other replies need none. "decide": exactly one standalone question, with default + defaultBy. "fyi": no attention needed; it goes to their FYI digest, not their inbox. Send fyi sparingly.',
-				},
-				default: {
-					type: 'string',
-					description: 'ask "decide" only (required there): one line saying what you will do if the human does not answer.',
-				},
-				defaultBy: {
-					type: 'string',
-					description:
-						'ask "decide" only (required there): ISO date (e.g. "2026-11-20") after which you go ahead with the default if there is no answer. A bare date runs to the end of that day, UTC.',
-				},
-				urgent: {
-					type: 'boolean',
-					description:
-						'ask "decide" only: pages the human\'s phone. Set it only when the fix needs something only they can do or approve AND waiting until they next read their inbox would cause real harm (outage, money, security, data loss, launch-day breakage). Otherwise leave it out.',
-				},
+				ask: ASK_PROP,
 			},
 			required: ['supersedes', 'to', 'body'],
 		},
@@ -415,7 +411,7 @@ const BASE_TOOLS = [
 	{
 		name: 'update_todo',
 		description:
-			'Partial update of a todo. Only supplied fields change. Use this to demote a priority, record progress in notes, or block/unblock an item. Pass status: "blocked" to mark blocked, status: null to clear it.',
+			'Partial update of a todo. Only supplied fields change. On an item someone assigned to you (`from`) you may change priority, status, notes and effort, not what was asked. Use this to demote a priority, record progress in notes, or block/unblock an item. Pass status: "blocked" to mark blocked, status: null to clear it.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -434,13 +430,78 @@ const BASE_TOOLS = [
 	{
 		name: 'complete_todo',
 		description:
-			'Remove a todo from your list — there is no "done" state. History belongs in state.md or commit messages. Errors if the id is not on your list.',
+			'Remove a todo from your list — there is no "done" state. History belongs in state.md or commit messages. An item with `from` was assigned to you: pass `answer`, which is sent to them as a message before the item is removed, so don\'t also send one. Errors if the id is not on your list.',
 		inputSchema: {
 			type: 'object',
 			properties: {
 				id: { type: 'string', description: 'The todo id to complete' },
+				answer: {
+					type: 'string',
+					description: 'Required when the item has `from`: what you did, decided or found (markdown). "No, because …" is an answer. Ignored on your own items.',
+				},
 			},
 			required: ['id'],
+		},
+	},
+	{
+		name: 'assign_todo',
+		description:
+			"Put a task on another member's list, when you need something from them: a decision, an answer, a piece of work. Their answer comes back to you as a message. Ask one thing per task, and make it stand on its own: what this is, where it lives (ticket path, file, message id, commit), what has happened so far, why it matters now, and the options. A task for a human member also needs `default` and `defaultBy`, so nobody waits on them for ever. Returns the id.",
+		inputSchema: {
+			type: 'object',
+			properties: {
+				member: { type: 'string', description: 'Whose list it goes on' },
+				as: AS_PROP,
+				title: { type: 'string', description: 'What you need, on one line that makes sense by itself in a list' },
+				priority: {
+					type: 'string',
+					enum: ['pressing', 'today', 'thisWeek', 'later'],
+					description: 'How soon they should get to it. For an agent this is what wakes them.',
+				},
+				description: {
+					type: 'string',
+					description: 'Everything they need to do or decide it (markdown). Required unless `messageId` points at a message that says it.',
+				},
+				messageId: { type: 'string', description: 'Id of a message that explains it. Their reply in that thread also closes the task.' },
+				default: {
+					type: 'string',
+					description: 'Required for a human member: one line saying what you will do if they do not answer.',
+				},
+				defaultBy: {
+					type: 'string',
+					description:
+						'Required for a human member: ISO date (e.g. "2026-11-20") after which you go ahead with the default if there is no answer. A bare date runs to the end of that day, UTC. You are woken once it passes.',
+				},
+				urgent: {
+					type: 'boolean',
+					description:
+						"Human members only: pages their phone. Set it only when the fix needs something only they can do or approve AND waiting until they next look at their tasks would cause real harm (outage, money, security, data loss, launch-day breakage). Otherwise leave it out.",
+				},
+				projectCode: { type: 'string', description: 'Optional project tag' },
+			},
+			required: ['member', 'title', 'priority'],
+		},
+	},
+	{
+		name: 'list_assigned_todos',
+		description:
+			"List the open tasks you have put on other members' lists, overdue first. `overdue: true` means `defaultBy` has passed: do the default, then close_assigned_todo. The cycle prompt already includes these.",
+		inputSchema: { type: 'object', properties: {} },
+	},
+	{
+		name: 'close_assigned_todo',
+		description:
+			'Close a task you put on another member\'s list. "answered": they answered somewhere else, such as in a chat with you. "default-applied": defaultBy passed with no answer and you did the default; `note` says what you did and goes to them as an FYI. "withdrawn": you no longer need it; a `note` saying why goes to them.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				member: { type: 'string', description: 'Whose list it is on' },
+				as: AS_PROP,
+				id: { type: 'string', description: 'The todo id' },
+				outcome: { type: 'string', enum: CLOSE_OUTCOMES },
+				note: { type: 'string', description: 'What you did, or why it no longer matters. Required for default-applied.' },
+			},
+			required: ['member', 'id', 'outcome'],
 		},
 	},
 	{
@@ -685,6 +746,7 @@ async function handleToolCall(name, args) {
 	await checkIdentity(name, args);
 	switch (name) {
 		case 'send_message': {
+			// default, defaultBy and urgent are task fields now; passed on so the refusal says so.
 			const { to, subject, body, cc, replyTo, projectCode, effort, ask, defaultBy, resolves, urgent } = args;
 			const { id, sentAt } = await adapter.sendMessage({
 				from: resolveMember(args),
@@ -775,9 +837,38 @@ async function handleToolCall(name, args) {
 		}
 
 		case 'complete_todo': {
-			const { id } = args;
-			await tasks.completeTodo(resolveMember(args), id);
-			return textResult(`Completed ${id}`);
+			const { id, answer } = args;
+			const member = resolveMember(args);
+			// Answering speaks for the list's owner: not the clerk's to do, nor an agent's as a human.
+			const isHostOnly = (await hostOnlyMembers()).has(member.toLowerCase());
+			const by = isHostOnly ? 'an agent' : (envMemberName ?? member);
+			const { messageId } = await tasks.completeTodo(member, id, { answer, by });
+			return textResult(messageId ? `Completed ${id}; the answer was sent as ${messageId}` : `Completed ${id}`);
+		}
+
+		case 'assign_todo': {
+			const { member, title, priority, description, messageId, defaultBy, urgent, projectCode } = args;
+			const { id } = await tasks.assignTodo(await resolveAsker(args), {
+				member,
+				title,
+				priority,
+				description,
+				messageId,
+				default: args.default,
+				defaultBy,
+				urgent,
+				projectCode,
+			});
+			return textResult({ id, member });
+		}
+
+		case 'list_assigned_todos':
+			return textResult(await tasks.listAssignedTodos(resolveMember(args)));
+
+		case 'close_assigned_todo': {
+			const { member, id, outcome, note } = args;
+			const { messageId } = await tasks.closeAssignedTodo(await resolveAsker(args), { member, id, outcome, note });
+			return textResult(messageId ? `Closed ${id} (${outcome}); ${member} was told in ${messageId}` : `Closed ${id} (${outcome})`);
 		}
 
 		case 'list_events':
@@ -893,7 +984,7 @@ async function handleMessage(message) {
 			sendResponse(id, {
 				protocolVersion: '2024-11-05',
 				capabilities: { tools: {} },
-				serverInfo: { name: 'teamos-tools', version: '2.3.0' },
+				serverInfo: { name: 'teamos-tools', version: '2.4.0' },
 			});
 			break;
 

@@ -112,6 +112,11 @@ function formatTodoForPrompt(item) {
 		`- [${item.priority}]${item.status === 'blocked' ? ' [BLOCKED]' : ''} ${item.title}  \`(id: ${item.id})\``,
 	);
 	if (item.description) parts.push(`    ${item.description.replace(/\n/g, '\n    ')}`);
+	if (item.from) {
+		parts.push(`    assigned by ${item.from}: finish it with \`complete_todo\` and an \`answer\`, which is sent to them`);
+	}
+	if (item.messageId) parts.push(`    message: ${item.messageId}`);
+	if (item.default) parts.push(`    if you don't answer by ${item.defaultBy}: ${item.default}`);
 	if (item.projectCode) parts.push(`    project: ${item.projectCode}`);
 	if (item.effort) parts.push(`    effort: ${item.effort}`);
 	if (item.notes) parts.push(`    notes: ${item.notes.replace(/\n/g, '\n    ')}`);
@@ -123,6 +128,31 @@ export async function buildTodoSection(member, tasksAdapter) {
 	const items = await tasksAdapter.listTodos(member).catch(() => []);
 	if (items.length === 0) return '_No open todos._';
 	return items.map(formatTodoForPrompt).join('\n');
+}
+
+function formatWaitingForPrompt(item) {
+	const parts = [`- ${item.overdue ? '**OVERDUE** ' : ''}${item.member}: ${item.title}  \`(id: ${item.id})\``];
+	if (item.messageId) parts.push(`    message: ${item.messageId}`);
+	if (item.default) parts.push(`    default${item.overdue ? '' : ` after ${item.defaultBy}`}: ${item.default}`);
+	if (item.overdue) {
+		parts.push(
+			`    ${item.defaultBy} passed with no answer. Do the default now, then \`close_assigned_todo({ member: "${item.member}", id: "${item.id}", outcome: "default-applied", note: "<what you did>" })\`.`,
+		);
+	}
+	return parts.join('\n');
+}
+
+/** What the member has asked of others and not had back. Null when there is nothing. */
+export async function buildWaitingSection(member, tasksAdapter) {
+	const items = (await tasksAdapter?.listAssignedTodos?.(member).catch(() => [])) ?? [];
+	if (items.length === 0) return null;
+	return items.map(formatWaitingForPrompt).join('\n');
+}
+
+/** The section as prompt lines, shared by cycles and chats. */
+export function waitingLines(text) {
+	if (!text) return [];
+	return ['', '## Waiting on Others', '', "Tasks you put on other members' lists. An answer arrives in your inbox and closes its task.", '', text];
 }
 
 function formatEventForPrompt(event) {
@@ -226,6 +256,7 @@ export async function buildCyclePrompt(member, priority, teamDir, adapters = {})
 		profile,
 		state,
 		todosText,
+		waitingText,
 		scheduleSections,
 		triggersSection,
 		watchesSection,
@@ -238,6 +269,7 @@ export async function buildCyclePrompt(member, priority, teamDir, adapters = {})
 		readTextOrEmpty(join(memberDir, 'profile.md')),
 		readTextOrEmpty(join(memberDir, 'state.md')),
 		buildTodoSection(member.name, adapters.tasks),
+		buildWaitingSection(member.name, adapters.tasks),
 		buildScheduleSections(member.name, adapters.schedule),
 		buildCommitTriggersSection(member.name, adapters.triggers),
 		buildWatchesSection(member.name, adapters.watches),
@@ -282,6 +314,7 @@ export async function buildCyclePrompt(member, priority, teamDir, adapters = {})
 		'## Your TODOs',
 		'',
 		todosText,
+		...waitingLines(waitingText),
 		'',
 		'## Due Events',
 		'',

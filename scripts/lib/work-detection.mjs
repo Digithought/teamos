@@ -18,6 +18,15 @@ export async function loadMembers(teamDir) {
 /** Priority of inbox mail that only Cc's the member — it waits like a `today` todo. */
 export const CC_PRIORITY = 'today';
 
+/** Priority at which a task assigned to someone else wakes its asker once `defaultBy` has passed. */
+export const OVERDUE_PRIORITY = 'today';
+
+/** Tasks `member` assigned whose default is due. */
+async function overdueAssigned(member, tasksAdapter) {
+	if (!tasksAdapter?.listAssignedTodos) return [];
+	return (await tasksAdapter.listAssignedTodos(member)).filter((t) => t.overdue);
+}
+
 /** To-addressed mail is pressing; mail on which the member is only Cc'd is CC_PRIORITY. */
 export function inboxPriority(summary, member) {
 	return summary.to?.includes(member) ? 'pressing' : CC_PRIORITY;
@@ -71,6 +80,11 @@ export async function memberHasWork(memberName, priority, teamDir, adapters = {}
 		}
 	}
 
+	// Check tasks this member put on others' lists: one whose defaultBy has passed
+	// is now the member's move (apply the default and close it).
+	if (PRIORITY_ORDER.indexOf(OVERDUE_PRIORITY) <= priorityIdx && (await overdueAssigned(memberName, adapters.tasks)).length > 0)
+		return true;
+
 	// Check schedule for due events — always via adapter so the contract stays
 	// stable across file / calendar backends.
 	if (adapters.schedule) {
@@ -114,6 +128,10 @@ export async function cycleWorkItems(memberName, priority, teamDir, adapters = {
 	if (adapters.tasks) {
 		for (const t of await adapters.tasks.listTodos(memberName)) {
 			if (t.status !== 'blocked' && within(t.priority)) items.push({ source: `todo "${t.title}"`, effort: t.effort });
+		}
+		// `effort` on these is the other member's setting, not this one's.
+		if (within(OVERDUE_PRIORITY)) {
+			for (const t of await overdueAssigned(memberName, adapters.tasks)) items.push({ source: `overdue task "${t.title}"` });
 		}
 	}
 	if (adapters.schedule) {

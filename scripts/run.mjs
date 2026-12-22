@@ -355,9 +355,10 @@ async function main() {
 	// One bag of wake-signal adapters, threaded through work detection, the
 	// cycle prompt and the idle loop. The sync adapter stays separate — it is
 	// not a wake signal and maintenance takes it on its own.
+	const messaging = await createMessagingAdapter(opts.messaging, config, teamDir);
 	const adapters = {
-		messaging: await createMessagingAdapter(opts.messaging, config, teamDir),
-		tasks: await createTasksAdapter(opts.tasks, config, teamDir),
+		messaging,
+		tasks: await createTasksAdapter(opts.tasks, config, teamDir, { messaging }),
 		schedule: await createScheduleAdapter(opts.schedule, config, teamDir),
 		triggers: await createTriggersAdapter(opts.triggers, config, teamDir, repoRoot),
 		watches: await createWatchesAdapter(opts.watches, config, teamDir, repoRoot),
