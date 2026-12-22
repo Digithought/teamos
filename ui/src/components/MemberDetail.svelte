@@ -2,16 +2,23 @@
 import { api } from '../lib/api.js';
 import { identity } from '../lib/identity.svelte.js';
 import { router } from '../lib/router.svelte.js';
-import { EFFORT_LEVELS, type Effort, type MailboxCounts, type MemberDetail, type TodoItem } from '../lib/types.js';
+import { myTasks } from '../lib/tasks.svelte.js';
+import { EFFORT_LEVELS, type Effort, type MailboxCounts, type MemberDetail, type MemberSummary } from '../lib/types.js';
+import FyiDigest from './FyiDigest.svelte';
 import Mailbox from './Mailbox.svelte';
 import MemberChat from './MemberChat.svelte';
 import MemberLogs from './MemberLogs.svelte';
+import TodoList from './TodoList.svelte';
 
 const { name }: { name: string } = $props();
 
 let detail = $state<MemberDetail | null>(null);
 let loading = $state(true);
-let tab = $state<'messages' | 'chat' | 'todos' | 'state' | 'schedule' | 'logs'>('messages');
+const TABS = ['messages', 'chat', 'todos', 'state', 'schedule', 'logs'] as const;
+type Tab = (typeof TABS)[number];
+let tab = $state<Tab>('messages');
+/** The roster, for who is human and who can be chatted with. */
+let members = $state<MemberSummary[]>([]);
 /** Reported up by <Mailbox> so the tab badge doesn't need a second fetch of the same mailboxes. */
 let mailCounts = $state<MailboxCounts | null>(null);
 
@@ -21,44 +28,36 @@ async function load() {
 	loading = true;
 	detail = await api.member(name);
 	loading = false;
-	if (router.query.msg) tab = 'messages';
 }
 
 $effect(() => {
 	name;
 	load();
+	api
+		.members()
+		.then((m) => (members = m))
+		.catch(() => {
+			/* without the roster the tabs still work; the chat buttons stay hidden */
+		});
 });
 
-let newTodoTitle = $state('');
-let newTodoPriority = $state('today');
-let newTodoEffort = $state<Effort | ''>('');
+// Links into this page say what to open: `?msg=` a message, `?tab=` a tab. A tab
+// is dropped from the URL once opened, so the same link works a second time.
+$effect(() => {
+	const { msg, tab: wanted } = router.query;
+	if (msg) {
+		tab = 'messages';
+	} else if (wanted) {
+		if (TABS.includes(wanted as Tab)) tab = wanted as Tab;
+		router.replace(router.path);
+	}
+});
 
-async function addTodo() {
-	if (!newTodoTitle.trim() || !detail) return;
-	const todo: TodoItem = { title: newTodoTitle.trim(), priority: newTodoPriority, status: 'pending' };
-	if (newTodoEffort) todo.effort = newTodoEffort;
-	const items = [...detail.todos.items, todo];
-	await api.updateTodos(name, { items });
-	detail.todos.items = items;
-	newTodoTitle = '';
-	newTodoEffort = '';
-}
-
-async function removeTodo(idx: number) {
-	if (!detail) return;
-	const items = detail.todos.items.filter((_, i) => i !== idx);
-	await api.updateTodos(name, { items });
-	detail.todos.items = items;
-}
-
-async function toggleTodoStatus(idx: number) {
-	if (!detail) return;
-	const items = [...detail.todos.items];
-	const item = { ...items[idx] };
-	item.status = item.status === 'done' ? 'pending' : 'done';
-	items[idx] = item;
-	await api.updateTodos(name, { items });
-	detail.todos.items = items;
+async function reloadTodos() {
+	const member = name;
+	const { items } = await api.todos(member);
+	if (detail && member === name) detail.todos.items = items;
+	void myTasks.refresh();
 }
 
 let newEventTitle = $state('');
@@ -86,28 +85,6 @@ async function removeEvent(id: string) {
 	detail.schedule.events = detail.schedule.events.filter((e) => (e as { id?: string }).id !== id);
 }
 
-function priorityColor(p: string): string {
-	const map: Record<string, string> = {
-		pressing: 'var(--danger)',
-		today: 'var(--warning)',
-		thisWeek: 'var(--primary)',
-		later: 'var(--text-light)',
-	};
-	return map[p] ?? 'var(--text-muted)';
-}
-
-function groupByPriority(items: TodoItem[]): [string, TodoItem[]][] {
-	const order = ['pressing', 'today', 'thisWeek', 'later'];
-	const groups = new Map<string, TodoItem[]>();
-	for (const item of items) {
-		const p = item.priority ?? 'later';
-		if (!groups.has(p)) groups.set(p, []);
-		groups.get(p)!.push(item);
-	}
-	return order.filter((p) => groups.has(p)).map((p) => [p, groups.get(p)!]);
-}
-
-const todoGroups = $derived(detail ? groupByPriority(detail.todos.items) : []);
 let editingState = $state(false);
 let stateText = $state('');
 let savingState = $state(false);
@@ -292,7 +269,8 @@ async function deleteMember() {
 
 	<div class="tab-content">
 		{#if tab === 'messages'}
-			<Mailbox {name} oncounts={(c) => (mailCounts = c)} />
+			{#if profileMeta.type === 'human'}<FyiDigest {name} />{/if}
+			<Mailbox {name} {members} oncounts={(c) => (mailCounts = c)} />
 
 		{:else if tab === 'chat'}
 			<MemberChat {name} />
@@ -301,55 +279,7 @@ async function deleteMember() {
 			<MemberLogs {name} />
 
 		{:else if tab === 'todos'}
-			<div class="add-form">
-				<input class="add-input" type="text" placeholder="New todo..." bind:value={newTodoTitle} onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter') addTodo(); }} />
-				<select class="add-select" bind:value={newTodoPriority}>
-					<option value="pressing">pressing</option>
-					<option value="today">today</option>
-					<option value="thisWeek">thisWeek</option>
-					<option value="later">later</option>
-				</select>
-				<select class="add-select" bind:value={newTodoEffort} title="Effort for the cycle that handles this todo">
-					<option value="">effort: member's</option>
-					{#each EFFORT_LEVELS as level}
-						<option value={level}>effort: {level}</option>
-					{/each}
-				</select>
-				<button class="add-btn" onclick={addTodo}>Add</button>
-			</div>
-			{#if todoGroups.length === 0}
-				<div class="empty">No todos</div>
-			{:else}
-				{#each todoGroups as [priority, items]}
-					<div class="todo-group">
-						<h3 class="todo-priority" style:color={priorityColor(priority)}>{priority}</h3>
-						{#each items as item, i}
-							{@const globalIdx = detail!.todos.items.indexOf(item)}
-							<div class="todo-item" class:blocked={item.status === 'blocked'} class:done={item.status === 'done'}>
-								<div class="todo-title">
-									<button class="todo-check" onclick={() => toggleTodoStatus(globalIdx)} title={item.status === 'done' ? 'Mark pending' : 'Mark done'}>
-										{item.status === 'done' ? '✓' : '○'}
-									</button>
-									<span class:strikethrough={item.status === 'done'}>{item.title}</span>
-									{#if item.status === 'blocked'}
-										<span class="blocked-badge">blocked</span>
-									{/if}
-									{#if item.projectCode}
-										<span class="project-badge">{item.projectCode}</span>
-									{/if}
-									{#if item.effort}
-										<span class="project-badge" title="Effort for the cycle that handles this">effort: {item.effort}</span>
-									{/if}
-									<button class="todo-remove" onclick={() => removeTodo(globalIdx)} title="Remove">×</button>
-								</div>
-								{#if item.notes || item.description}
-									<div class="todo-notes">{item.notes ?? item.description}</div>
-								{/if}
-							</div>
-						{/each}
-					</div>
-				{/each}
-			{/if}
+			<TodoList owner={name} items={detail.todos.items} {members} onchanged={reloadTodos} />
 
 		{:else if tab === 'state'}
 			<div class="state-content">
@@ -578,39 +508,6 @@ async function deleteMember() {
 	}
 	.empty { text-align: center; padding: 2rem; color: var(--text-muted); font-style: italic; }
 
-	.todo-group { margin-bottom: 1.25rem; }
-	.todo-group:last-child { margin-bottom: 0; }
-	.todo-priority {
-		font-size: 0.75rem;
-		font-weight: 700;
-		text-transform: uppercase;
-		letter-spacing: 0.04em;
-		margin-bottom: 0.5rem;
-	}
-	.todo-item {
-		padding: 0.625rem 0.75rem;
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
-		margin-bottom: 0.375rem;
-	}
-	.todo-item.blocked { border-left: 3px solid var(--danger); }
-	.todo-title {
-		font-weight: 600;
-		font-size: 0.875rem;
-		display: flex;
-		align-items: center;
-		gap: 0.5rem;
-		flex-wrap: wrap;
-	}
-	.blocked-badge {
-		font-size: 0.65rem;
-		font-weight: 700;
-		text-transform: uppercase;
-		padding: 0.06rem 0.4rem;
-		border-radius: 99px;
-		background: var(--danger-subtle);
-		color: var(--danger);
-	}
 	.project-badge {
 		font-size: 0.65rem;
 		font-weight: 600;
@@ -619,13 +516,6 @@ async function deleteMember() {
 		background: var(--primary-subtle);
 		color: var(--primary);
 	}
-	.todo-notes {
-		font-size: 0.8rem;
-		color: var(--text-muted);
-		margin-top: 0.25rem;
-		line-height: 1.5;
-	}
-
 	.state-content {
 		max-height: 600px;
 		overflow-y: auto;
@@ -735,31 +625,17 @@ async function deleteMember() {
 	}
 	.add-btn:hover { background: var(--primary-hover); }
 
-	.todo-check {
-		font-size: 0.9rem;
-		width: 1.5rem;
-		height: 1.5rem;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		border-radius: 50%;
-		border: 1px solid var(--border);
-		flex-shrink: 0;
-		transition: all var(--transition);
-		color: var(--text-muted);
+	@media (max-width: 640px) {
+		.header { flex-wrap: wrap; gap: 0.5rem; }
+		.header-info { flex-wrap: wrap; gap: 0.25rem 0.5rem; }
+		.header-actions { width: 100%; }
+		.roles { flex-wrap: wrap; }
+		.tabs { overflow-x: auto; scrollbar-width: none; }
+		.tab { flex-shrink: 0; padding: 0.625rem 0.75rem; }
+		.tab-content { padding: 0.75rem; }
+		.add-form { flex-wrap: wrap; }
+		.add-input { flex-basis: 100%; min-width: 0; font-size: 1rem; }
+		.profile-form .form-row { flex-wrap: wrap; }
+		.event { flex-wrap: wrap; gap: 0.25rem 0.75rem; }
 	}
-	.todo-check:hover { border-color: var(--primary); color: var(--primary); }
-	.todo-item.done .todo-check { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
-	.todo-remove {
-		margin-left: auto;
-		color: var(--text-light);
-		font-size: 1.1rem;
-		line-height: 1;
-		padding: 0.125rem 0.375rem;
-		border-radius: var(--radius);
-		transition: all var(--transition);
-	}
-	.todo-remove:hover { color: var(--danger); background: var(--danger-subtle); }
-	.strikethrough { text-decoration: line-through; opacity: 0.5; }
-	.todo-item.done { opacity: 0.6; }
 </style>

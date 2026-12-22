@@ -3,11 +3,12 @@ import ComposeMessage from './components/ComposeMessage.svelte';
 import Dashboard from './components/Dashboard.svelte';
 import IdentityPicker from './components/IdentityPicker.svelte';
 import MemberDetail from './components/MemberDetail.svelte';
-import NeedsYou from './components/NeedsYou.svelte';
+import MyTasks from './components/MyTasks.svelte';
 import OrgEditor from './components/OrgEditor.svelte';
 import { api } from './lib/api.js';
 import { identity } from './lib/identity.svelte.js';
 import { router } from './lib/router.svelte.js';
+import { myTasks } from './lib/tasks.svelte.js';
 import type { SiblingInfo } from './lib/types.js';
 
 let sibling = $state<SiblingInfo | null>(null);
@@ -21,19 +22,23 @@ let sibling = $state<SiblingInfo | null>(null);
 const memberName = $derived(router.match('/member/:name')?.name ?? null);
 const isCompose = $derived(router.path === '/compose');
 const isOrg = $derived(router.path === '/org');
-const isNeeds = $derived(router.path === '/needs');
+const isTasks = $derived(router.path === '/tasks');
 
-/** Open decides waiting on the viewer, when the viewer is a human member. Refreshed on navigation. */
-let needsCount = $state(0);
+/** The list was "Needs you" at #/needs; pushes already sent and bookmarks still point there. */
+$effect(() => {
+	if (/^\/needs(\/|$)/.test(router.path)) router.replace('/tasks');
+});
+
+/** Refreshed on navigation, and when a phone brings the tab back. */
 $effect(() => {
 	router.path;
 	const me = identity.name;
-	if (!me) return;
-	api
-		.members()
-		.then((m) => (m.some((x) => x.name === me && x.type === 'human') ? api.attention(me) : null))
-		.then((a) => (needsCount = a ? a.needs.length : 0))
-		.catch(() => {});
+	myTasks.refresh(me);
+	const onVisible = () => {
+		if (document.visibilityState === 'visible') myTasks.refresh(me);
+	};
+	document.addEventListener('visibilitychange', onVisible);
+	return () => document.removeEventListener('visibilitychange', onVisible);
 });
 
 $effect(() => {
@@ -50,9 +55,9 @@ $effect(() => {
 	<a class="nav-brand" href="#/">TeamOS</a>
 	<div class="nav-links">
 		<a class="nav-link" class:active={router.path === '/'} href="#/">Dashboard</a>
-		<a class="nav-link" class:active={isNeeds} href="#/needs">
-			Needs you
-			{#if needsCount > 0}<span class="nav-count">{needsCount}</span>{/if}
+		<a class="nav-link" class:active={isTasks} href="#/tasks">
+			My tasks
+			{#if myTasks.count > 0}<span class="nav-count">{myTasks.count}</span>{/if}
 		</a>
 		<a class="nav-link" class:active={isOrg} href="#/org">Org</a>
 		<a class="nav-link" class:active={isCompose} href="#/compose">Compose</a>
@@ -71,8 +76,8 @@ $effect(() => {
 		<ComposeMessage />
 	{:else if isOrg}
 		<OrgEditor />
-	{:else if isNeeds}
-		<NeedsYou />
+	{:else if isTasks}
+		<MyTasks />
 	{:else}
 		<Dashboard />
 	{/if}
@@ -137,5 +142,12 @@ $effect(() => {
 		max-width: 1200px;
 		margin: 0 auto;
 		padding: 1.5rem;
+	}
+	@media (max-width: 640px) {
+		.nav { gap: 0.5rem; padding: 0 0.75rem; }
+		.nav-links { min-width: 0; overflow-x: auto; scrollbar-width: none; }
+		.nav-link { padding: 0.375rem 0.5rem; white-space: nowrap; flex-shrink: 0; }
+		.sibling-link { padding: 0.25rem 0.5rem; white-space: nowrap; }
+		.main { padding: 1rem 0.75rem; }
 	}
 </style>

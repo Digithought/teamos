@@ -1,14 +1,18 @@
 <script lang="ts">
 import { tick, untrack } from 'svelte';
 import { api } from '../lib/api.js';
+import { identity } from '../lib/identity.svelte.js';
 import { router } from '../lib/router.svelte.js';
-import type { MailBox, MailboxCounts, Thread, ThreadMessage } from '../lib/types.js';
+import { chatAbout } from '../lib/tasks.svelte.js';
+import type { MailBox, MailboxCounts, MemberSummary, Thread, ThreadMessage } from '../lib/types.js';
 
 const {
 	name,
+	members,
 	oncounts,
 }: {
 	name: string;
+	members: MemberSummary[];
 	oncounts?: (counts: MailboxCounts) => void;
 } = $props();
 
@@ -53,6 +57,8 @@ let bodiesLoading = $state(false);
 let busy = $state<string | null>(null);
 /** Set while a deep link (?msg=) is waiting for its thread to render. */
 let scrollTarget = $state<string | null>(null);
+/** The last deep link named a message this member has no copy of. */
+let linkMissing = $state(false);
 let paneEl = $state<HTMLDivElement | null>(null);
 
 // Chip counts are conversations, not messages — they label rows the filter shows.
@@ -143,25 +149,41 @@ async function load(keepSelection = true) {
 	if (!keepSelection && !picked && filter === 'inbox' && fresh.length > 0 && !fresh.some((t) => t.inboxCount > 0)) {
 		filter = 'all';
 	}
-	const deepLink = router.query.msg;
-	if (deepLink) {
-		// A deep link is honored once, then dropped from the URL. Left in place,
-		// every later load re-applied it: archiving the thread a Reply came back
-		// to took it out of the Inbox, so the next load flipped the filter to All
-		// and re-opened that thread over whatever was selected.
-		router.replace(router.path);
-		const owner = fresh.find((t) => t.messages.some((m) => m.id === deepLink));
-		if (owner) {
-			if (!matchesFilter(owner, filter)) filter = 'all';
-			await openThread(owner, [deepLink]);
-			scrollTarget = deepLink;
-		}
-	}
-	if (!selectedId) {
-		const first = fresh.find((t) => matchesFilter(t, filter) && matchesSearch(t, search));
-		if (first) await openThread(first);
+	// A pending deep link picks the thread itself, below.
+	if (!selectedId && !router.query.msg) await openFirst();
+}
+
+async function openFirst() {
+	const first = threads.find((t) => matchesFilter(t, filter) && matchesSearch(t, search));
+	if (first) await openThread(first);
+}
+
+async function openLinked(id: string) {
+	// A deep link is honored once, then dropped from the URL. Left in place,
+	// every later load re-applied it: archiving the thread a Reply came back
+	// to took it out of the Inbox, so the next load flipped the filter to All
+	// and re-opened that thread over whatever was selected.
+	router.replace(router.path);
+	const find = () => threads.find((t) => t.messages.some((m) => m.id === id));
+	// Not here: it may have arrived since this page loaded.
+	if (!find()) await load();
+	const owner = find();
+	linkMissing = !owner;
+	if (owner) {
+		if (!matchesFilter(owner, filter)) filter = 'all';
+		await openThread(owner, [id]);
+		scrollTarget = id;
+	} else if (!selectedId) {
+		await openFirst();
 	}
 }
+
+// Also while the mailbox is already on screen: the FYI digest above links here.
+$effect(() => {
+	const id = router.query.msg;
+	if (!id || loading) return;
+	untrack(() => void openLinked(id));
+});
 
 $effect(() => {
 	// Only the member identity re-runs this. `load` reads `threads` before its
@@ -281,6 +303,17 @@ async function archiveThread(thread: Thread) {
 	}
 }
 
+/** A chat about a message is with whoever sent it, so only an agent's messages offer one. */
+function canChatAbout(msg: ThreadMessage): boolean {
+	return msg.from !== identity.name && members.some((m) => m.name === msg.from && m.type === 'ai');
+}
+
+function decideLabel(msg: ThreadMessage): string {
+	if (!msg.resolvedBy) return 'decide';
+	if (msg.resolution === 'default-applied') return 'decided: default';
+	return msg.resolution === 'withdrawn' ? 'withdrawn' : 'decided';
+}
+
 function replyHref(msg: ThreadMessage, all = false): string {
 	const qs = `re=${encodeURIComponent(msg.id)}&inbox=${encodeURIComponent(name)}${all ? '&all=1' : ''}`;
 	return `#/compose?${qs}`;
@@ -359,6 +392,12 @@ function roleOf(msg: ThreadMessage): string {
 {#if loading}
 	<div class="empty">Loading messages...</div>
 {:else}
+	{#if linkMissing}
+		<div class="notice" role="status">
+			That message is not in {name}'s mailboxes. It may have been deleted, or sent only to others.
+			<button class="action-btn plain" onclick={() => (linkMissing = false)}>Dismiss</button>
+		</div>
+	{/if}
 	<div class="panes">
 		<div class="thread-list">
 			{#if visible.length === 0}
@@ -448,7 +487,7 @@ function roleOf(msg: ThreadMessage): string {
 								{/if}
 								{#if msg.ask === 'decide'}
 									<span class="row-badge" class:decide={!msg.resolvedBy} class:done={!!msg.resolvedBy}>
-										{msg.resolvedBy ? (msg.resolution === 'default-applied' ? 'decided: default' : 'decided') : 'decide'}
+										{decideLabel(msg)}
 									</span>
 								{:else if msg.ask === 'fyi'}
 									<span class="row-badge fyi">fyi</span>
@@ -484,6 +523,15 @@ function roleOf(msg: ThreadMessage): string {
 										<a class="action-btn reply" href={replyHref(msg)}>Reply</a>
 										{#if msg.to.length + (msg.cc?.length ?? 0) > 1}
 											<a class="action-btn reply" href={replyHref(msg, true)}>Reply All</a>
+										{/if}
+										{#if canChatAbout(msg)}
+											<button
+												class="action-btn reply"
+												title={`Talk to ${msg.from} about this message`}
+												onclick={() => chatAbout.open(msg.from, { messageId: msg.id })}
+											>
+												Chat about this
+											</button>
 										{/if}
 										{#if msg.boxes.includes('inbox')}
 											<button
@@ -575,8 +623,15 @@ function roleOf(msg: ThreadMessage): string {
 		align-items: start;
 	}
 	@media (max-width: 900px) {
-		.panes { grid-template-columns: 1fr; }
+		.panes { grid-template-columns: minmax(0, 1fr); }
 		.thread-list { max-height: 320px; }
+	}
+	@media (max-width: 640px) {
+		/* One line per message: who, what about and when still have to fit. */
+		.msg-role { display: none; }
+		.action-btn { padding: 0.45rem 0.7rem; }
+		.filters { width: 100%; flex-wrap: wrap; justify-content: space-between; }
+		.filter { padding: 0.45rem 0.4rem; }
 	}
 
 	.thread-list {
@@ -770,6 +825,17 @@ function roleOf(msg: ThreadMessage): string {
 	.action-btn.delete { color: var(--danger); }
 	.action-btn.delete:hover { background: var(--danger-subtle); }
 
+	.notice {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		flex-wrap: wrap;
+		font-size: 0.8rem;
+		background: var(--warning-subtle);
+		border-radius: var(--radius);
+		padding: 0.4rem 0.7rem;
+		margin-bottom: 0.75rem;
+	}
 	.empty { text-align: center; padding: 2rem; color: var(--text-muted); font-style: italic; }
 	.empty.small { padding: 1rem; font-size: 0.8rem; }
 </style>

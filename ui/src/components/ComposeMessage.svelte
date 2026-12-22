@@ -19,8 +19,6 @@ let projectCode = $state('');
 let effort = $state<Effort | ''>('');
 let body = $state('');
 let ask = $state<Ask | ''>('');
-let askDefault = $state('');
-let askDefaultBy = $state('');
 
 let replyMessage = $state<Message | null>(null);
 let inboxOwner = $state<string | null>(null);
@@ -29,8 +27,9 @@ let isReplyAll = $state(false);
 const isReply = $derived(!!replyMessage);
 
 /**
- * A new thread to a human, from anyone but a human, must say what it wants
- * (`decide` or `fyi`); the server refuses it otherwise. See docs/messages.md.
+ * A new thread to a human, from anyone but a human, can only be an FYI; the
+ * server refuses it otherwise. Anything they must answer is a task on their
+ * list. See docs/messages.md.
  */
 const humanNames = $derived(new Set(members.filter((m) => m.type === 'human').map((m) => m.name)));
 const needsAsk = $derived(
@@ -38,9 +37,7 @@ const needsAsk = $derived(
 );
 /** Only a human sender may set the recipient cycle's effort; the server refuses it otherwise. */
 const canSetEffort = $derived(humanNames.has(from.trim()));
-const askIncomplete = $derived(
-	needsAsk && (!ask || (ask === 'decide' && (!askDefault.trim() || !askDefaultBy))),
-);
+const askIncomplete = $derived(needsAsk && !ask);
 const backPath = $derived.by(() => {
 	if (!inboxOwner) return '/';
 	const msg = replyMessage;
@@ -124,12 +121,7 @@ async function send() {
 			replyTo: replyMessage?.id,
 			projectCode: projectCode || undefined,
 			effort: canSetEffort && effort ? effort : undefined,
-			...(needsAsk && ask
-				? {
-						ask,
-						...(ask === 'decide' ? { default: askDefault.trim(), defaultBy: askDefaultBy } : {}),
-					}
-				: {}),
+			ask: needsAsk && ask ? ask : undefined,
 		});
 	} catch (err) {
 		sendError = err instanceof Error ? err.message : String(err);
@@ -152,8 +144,6 @@ function reset() {
 	effort = '';
 	body = '';
 	ask = '';
-	askDefault = '';
-	askDefaultBy = '';
 	sent = false;
 	sendError = null;
 	replyMessage = null;
@@ -258,23 +248,12 @@ function reset() {
 		{#if needsAsk}
 			<div class="form-row">
 				<div class="form-group" style="flex:1">
-					<label class="label" for="ask">Ask (to a human)</label>
+					<label class="label" for="ask">Ask (to a human; for a question, assign them a task)</label>
 					<select id="ask" bind:value={ask}>
 						<option value="">Choose...</option>
-						<option value="decide">Decide: one question, with a default</option>
 						<option value="fyi">FYI: no attention needed</option>
 					</select>
 				</div>
-				{#if ask === 'decide'}
-					<div class="form-group" style="flex:2">
-						<label class="label" for="ask-default">Default if no answer</label>
-						<input id="ask-default" type="text" bind:value={askDefault} placeholder="What happens if they say nothing" />
-					</div>
-					<div class="form-group" style="flex:1">
-						<label class="label" for="ask-default-by">Default goes ahead after</label>
-						<input id="ask-default-by" type="date" bind:value={askDefaultBy} />
-					</div>
-				{/if}
 			</div>
 		{/if}
 
