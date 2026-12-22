@@ -65,7 +65,7 @@ export function getAvailableAgents() {
  * `${TEAMOS_MEMBER_NAME}` interpolation in the project's static `.mcp.json`
  * (installed by `init.mjs`) resolves to the active member for this cycle.
  */
-function buildMcpEnv(mcpContext) {
+export function buildMcpEnv(mcpContext) {
 	if (!mcpContext) return process.env;
 	return {
 		...process.env,

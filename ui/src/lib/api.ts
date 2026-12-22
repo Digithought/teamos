@@ -22,6 +22,7 @@ import type {
 	TicketCounts,
 	TodoItem,
 } from './types.js';
+import type { ComponentSource, DashboardView, OverviewRow } from './dashboards.js';
 import type { LogChunk, LogEntry } from './logs.js';
 
 type MemoInput = Omit<Memo, 'postedAt'>;
@@ -324,6 +325,13 @@ export const api = {
 			`/api/members/${encodeURIComponent(member)}/logs/${encodeURIComponent(name)}${qs ? `?${qs}` : ''}`,
 		);
 	},
+	/** Status and headline of every member with a dashboard. */
+	dashboards: () => get<OverviewRow[]>('/api/dashboards'),
+	dashboard: (name: string) => get<DashboardView>(`/api/dashboards/${encodeURIComponent(name)}`),
+	/** The same, running its feeds now rather than when they're next due. */
+	refreshDashboard: (name: string) => post<DashboardView>(`/api/dashboards/${encodeURIComponent(name)}/refresh`, {}),
+	dashboardComponent: (name: string, component: string) =>
+		get<ComponentSource>(`/api/dashboards/${encodeURIComponent(name)}/components/${encodeURIComponent(component)}`),
 	messagingInfo: () => get<MessagingInfo>('/api/messaging/info'),
 	me: () => get<MeInfo>('/api/me'),
 };

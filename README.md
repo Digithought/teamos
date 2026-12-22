@@ -18,6 +18,8 @@ The runner provides full context — organization docs, news, projects, and the 
 - **Sync** — Git commit/push (default) or S3-compatible storage (Tigris, MinIO)
 - **Agent** — Claude Code CLI (default, works headless), Cursor, or Augment (local only)
 
+Each member can also build a **dashboard**: the page where a human reads how its long-running work stands, with live data from scripts it writes (see `teamos/docs/dashboards.md`).
+
 ### Package Structure
 
 ```
@@ -68,6 +70,14 @@ teamos/
 │       ├── watches/
 │       │   ├── index.mjs        # Interface + factory
 │       │   └── file.mjs         # File-backed watched.json adapter + probe runner
+│       ├── dashboards/
+│       │   ├── files.mjs        # Safe names and paths
+│       │   ├── schema.mjs       # Panel types, their props, bindings to feeds
+│       │   ├── feeds.mjs        # Runs feed scripts, reads data files
+│       │   ├── store.mjs        # Reads and writes a dashboard (the MCP tools)
+│       │   └── view.mjs         # What the web dashboard draws
+│       ├── migrations/
+│       │   └── 002-dashboards.mjs  # A starter dashboard for each active AI member
 │       ├── chat/
 │       │   ├── about.mjs        # "Chat about this": the item a chat was opened on
 │       │   ├── prompt.mjs       # Chat prompt assembly + transcript rendering
@@ -82,6 +92,7 @@ teamos/
 │   ├── clerk.md                 # Rules for clerk agent
 │   ├── clerk-efficiency.md      # Rules for weekly efficiency analysis
 │   ├── daily-checkin.md         # Rules for daily check-in
+│   ├── dashboard.md             # Rules for building a dashboard
 │   ├── self-assessment.md       # Rules for weekly self-assessment
 │   └── root.md                  # Section appended to host AGENTS.md
 ├── templates/
@@ -112,6 +123,7 @@ team/
 │       ├── schedule.json
 │       ├── triggers.json    # Commit-trigger subscriptions + last-seen SHA
 │       ├── watched.json     # Watch subscriptions (observations live in team/.logs/watches/)
+│       ├── dashboard/       # The member's dashboard: panels, feeds, components
 │       ├── inbox.json       # { items: [<messageId>, ...] } — current mail
 │       ├── sent.json        # { items: [...] } — what this member has sent
 │       └── archives.json    # { items: [...] } — handled / archived mail
@@ -119,6 +131,7 @@ team/
 ├── docs/                # Shared documentation
 ├── archives/            # Archived org-level items (memos, projects), and files as they were before a migration
 └── .logs/               # Agent execution logs (git-ignored)
+    └── dashboards/<name>/<feed>.json  # Dashboard data written from outside teamos
 ```
 
 Messages live in a single master store (`team/messages/`). Per-member mailboxes are just lists of message ids — content is never duplicated. See `teamos/docs/messages.md` for the full protocol.
@@ -820,6 +833,12 @@ scroll to that message.
 Grouping is served by `GET /api/members/:name/threads` and bodies by
 `POST /api/messages/batch` — both dashboard-only views over the same adapter,
 adding nothing to the agent-facing contract.
+
+### Member dashboards
+
+A member's **Dashboard** tab, first when it has one, is the page it built to show how its long-running work stands: project cards with status and next step, meters, charts, lists, and components of its own. Its headline and status also show on the member's card on the home page. Members change theirs with the tools `get_dashboard`, `set_dashboard`, `set_panel` and `remove_panel`; the page itself is display only.
+
+Live data comes from feeds: scripts the member wrote, run by the dashboard's server with the same user, directory and environment as a chat with that member, or data files that something outside teamos writes to `team/.logs/dashboards/<name>/`. A member's own components are drawn in a sandboxed frame that can't reach the API or load anything from the network. `teamos/docs/dashboards.md` has the panel types, the file formats and the security notes.
 
 ### Chat with a member
 

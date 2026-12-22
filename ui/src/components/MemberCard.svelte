@@ -1,8 +1,12 @@
 <script lang="ts">
+import { clock } from '../lib/clock.svelte.js';
+import { ago, type OverviewRow } from '../lib/dashboards.js';
 import { identity } from '../lib/identity.svelte.js';
 import type { MemberSummary } from '../lib/types.js';
+import StatusMark from './dashboard/StatusMark.svelte';
 
-const { member }: { member: MemberSummary } = $props();
+/** `dashboard` is the member's own account of how things stand, when it keeps one. */
+const { member, dashboard }: { member: MemberSummary; dashboard?: OverviewRow } = $props();
 
 const isMe = $derived(identity.name === member.name);
 </script>
@@ -18,6 +22,17 @@ const isMe = $derived(identity.name === member.name);
 		</span>
 	</div>
 	<div class="title">{member.title}</div>
+	{#if dashboard}
+		<div class="standing">
+			{#if dashboard.status}<StatusMark status={dashboard.status} />{/if}
+			{#if dashboard.updatedAt}<span class="age">{ago(dashboard.updatedAt, clock.now)}</span>{/if}
+			{#if dashboard.error}
+				<p class="headline">Its dashboard can't be read</p>
+			{:else if dashboard.headline}
+				<p class="headline">{dashboard.headline}</p>
+			{/if}
+		</div>
+	{/if}
 	<div class="stats">
 		{#if member.inboxCount > 0}
 			<span class="stat inbox">
@@ -106,6 +121,25 @@ const isMe = $derived(identity.name === member.name);
 		font-size: 0.8rem;
 		color: var(--text-muted);
 		margin-bottom: 0.75rem;
+	}
+	.standing {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.15rem 0.6rem;
+		margin-bottom: 0.75rem;
+	}
+	.standing .age { font-size: 0.72rem; color: var(--text-muted); margin-left: auto; }
+	.headline {
+		width: 100%;
+		font-size: 0.85rem;
+		line-height: 1.4;
+		overflow-wrap: anywhere;
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 3;
+		line-clamp: 3;
+		overflow: hidden;
 	}
 	.stats {
 		display: flex;

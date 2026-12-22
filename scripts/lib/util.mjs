@@ -171,6 +171,12 @@ export function buildToolsPromptSection(role) {
 		'- **remove_watch** — Unsubscribe by removing a watch.',
 		'',
 		'You cannot supply a command — only a registered probe name, and an unknown name is an error. Watches are **edge-triggered**: you are woken when a probe result changes, not for as long as the condition holds, so a condition that stays true costs you exactly one cycle.',
+		'',
+		'**Dashboard** — see `teamos/docs/dashboards.md` for panel types and feeds. The page the human reads to see how your work stands:',
+		'- **get_dashboard** — Your dashboard as written, with your feeds, components and any `problems`.',
+		'- **set_dashboard** — Change the `headline`, `status` or `layout`. What you leave out stays.',
+		'- **set_panel** — Add or replace one panel (`id`, `type`, and that type\'s props). You need not read the others first.',
+		'- **remove_panel** — Remove a panel by id.',
 	);
 
 	return lines;

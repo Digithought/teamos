@@ -1,9 +1,11 @@
 <script lang="ts">
-import { api } from '../lib/api.js';
+import { ApiError, api } from '../lib/api.js';
+import type { DashboardView } from '../lib/dashboards.js';
 import { identity } from '../lib/identity.svelte.js';
 import { router } from '../lib/router.svelte.js';
 import { myTasks } from '../lib/tasks.svelte.js';
 import { EFFORT_LEVELS, type Effort, type MailboxCounts, type MemberDetail, type MemberSummary } from '../lib/types.js';
+import DashboardTab from './dashboard/DashboardTab.svelte';
 import FyiDigest from './FyiDigest.svelte';
 import Mailbox from './Mailbox.svelte';
 import MemberChat from './MemberChat.svelte';
@@ -14,7 +16,7 @@ const { name }: { name: string } = $props();
 
 let detail = $state<MemberDetail | null>(null);
 let loading = $state(true);
-const TABS = ['messages', 'chat', 'todos', 'state', 'schedule', 'logs'] as const;
+const TABS = ['dashboard', 'messages', 'chat', 'todos', 'state', 'schedule', 'logs'] as const;
 type Tab = (typeof TABS)[number];
 let tab = $state<Tab>('messages');
 /** The roster, for who is human and who can be chatted with. */
@@ -22,12 +24,36 @@ let members = $state<MemberSummary[]>([]);
 /** Reported up by <Mailbox> so the tab badge doesn't need a second fetch of the same mailboxes. */
 let mailCounts = $state<MailboxCounts | null>(null);
 
+/** Null when the member has none; otherwise it's the first tab, and the one a visit opens on. */
+let dashboard = $state.raw<{ view: DashboardView | null } | null>(null);
+/** Whose tab has been chosen, by a link or by opening on the dashboard, so a reload keeps it. */
+let openedFor = '';
+
 const isMe = $derived(identity.name === name);
+
+async function findDashboard(member: string) {
+	try {
+		const view = await api.dashboard(member);
+		return view.exists ? { view } : null;
+	} catch (err) {
+		// No such thing here, against a failure the tab should show.
+		return err instanceof ApiError && (err.status === 404 || err.status === 400) ? null : { view: null };
+	}
+}
 
 async function load() {
 	loading = true;
-	detail = await api.member(name);
+	const asked = name;
+	const [member, found] = await Promise.all([api.member(asked), findDashboard(asked)]);
+	if (asked !== name) return;
+	detail = member;
+	dashboard = found;
 	loading = false;
+	if (openedFor !== asked) {
+		openedFor = asked;
+		if (found) tab = 'dashboard';
+	}
+	if (!found && tab === 'dashboard') tab = 'messages';
 }
 
 $effect(() => {
@@ -47,8 +73,12 @@ $effect(() => {
 	const { msg, tab: wanted } = router.query;
 	if (msg) {
 		tab = 'messages';
+		openedFor = name;
 	} else if (wanted) {
-		if (TABS.includes(wanted as Tab)) tab = wanted as Tab;
+		if (TABS.includes(wanted as Tab)) {
+			tab = wanted as Tab;
+			openedFor = name;
+		}
 		router.replace(router.path);
 	}
 });
@@ -253,6 +283,9 @@ async function deleteMember() {
 	{/if}
 
 	<div class="tabs">
+		{#if dashboard}
+			<button class="tab" class:active={tab === 'dashboard'} onclick={() => tab = 'dashboard'}>Dashboard</button>
+		{/if}
 		<button class="tab" class:active={tab === 'messages'} onclick={() => tab = 'messages'}>
 			Messages {#if mailCounts && mailCounts.inboxMessages > 0}<span class="badge">{mailCounts.inboxMessages}</span>{/if}
 		</button>
@@ -267,8 +300,10 @@ async function deleteMember() {
 		<button class="tab" class:active={tab === 'logs'} onclick={() => tab = 'logs'}>Logs</button>
 	</div>
 
-	<div class="tab-content">
-		{#if tab === 'messages'}
+	<div class="tab-content" class:bare={tab === 'dashboard'}>
+		{#if tab === 'dashboard' && dashboard}
+			{#key name}<DashboardTab {name} initial={dashboard.view} />{/key}
+		{:else if tab === 'messages'}
 			{#if profileMeta.type === 'human'}<FyiDigest {name} />{/if}
 			<Mailbox {name} {members} oncounts={(c) => (mailCounts = c)} />
 
@@ -334,7 +369,8 @@ async function deleteMember() {
 	.header {
 		display: flex;
 		align-items: center;
-		gap: 1rem;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
 		margin-bottom: 0.75rem;
 	}
 	.back {
@@ -477,8 +513,11 @@ async function deleteMember() {
 		gap: 0.25rem;
 		border-bottom: 1px solid var(--border);
 		margin-bottom: 1rem;
+		overflow-x: auto;
+		scrollbar-width: none;
 	}
 	.tab {
+		flex: none;
 		padding: 0.625rem 1rem;
 		font-weight: 500;
 		font-size: 0.875rem;
@@ -506,6 +545,8 @@ async function deleteMember() {
 		border-radius: var(--radius);
 		padding: 1rem;
 	}
+	/* Panels are their own boxes. */
+	.tab-content.bare { background: none; border: none; padding: 0; }
 	.empty { text-align: center; padding: 2rem; color: var(--text-muted); font-style: italic; }
 
 	.project-badge {

@@ -1,6 +1,9 @@
 <script lang="ts">
-import { api } from '../lib/api.js';
+import { ApiError, api } from '../lib/api.js';
+import { clock } from '../lib/clock.svelte.js';
+import type { OverviewRow } from '../lib/dashboards.js';
 import { identity } from '../lib/identity.svelte.js';
+import { pollWhileVisible } from '../lib/poll.js';
 import type { MemberSummary, Memo, Project, SiblingInfo, TicketCounts } from '../lib/types.js';
 import MemberCard from './MemberCard.svelte';
 import TicketPipeline from './TicketPipeline.svelte';
@@ -60,6 +63,23 @@ async function load() {
 $effect(() => {
 	load();
 });
+
+/** How each member says things stand, on its card. Kept fresh, since feeds move without anyone touching the page. */
+let overview = $state.raw<Record<string, OverviewRow>>({});
+
+$effect(() =>
+	pollWhileVisible(async () => {
+		try {
+			const rows = await api.dashboards();
+			clock.sync();
+			overview = Object.fromEntries(rows.map((row) => [row.member, row]));
+			return rows.some((row) => row.pending) ? 2000 : 60_000;
+		} catch (err) {
+			if (err instanceof ApiError && err.status === 404) return null;
+			throw err;
+		}
+	}),
+);
 
 async function cycleStop() {
 	stoppingCycle = true;
@@ -271,7 +291,7 @@ const hasTickets = $derived(
 
 		<div class="member-grid">
 			{#each members as member}
-				<MemberCard {member} />
+				<MemberCard {member} dashboard={overview[member.name]} />
 			{/each}
 		</div>
 	</section>
