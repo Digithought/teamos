@@ -853,8 +853,8 @@ export function teamosApi(opts: ApiOptions): Plugin {
 	//
 	// `ask: fyi` needs nothing from them: the adapter files it straight to their
 	// archives and the digest lists recent ones. Questions are tasks on their
-	// list; `needs` is only the `ask: decide` messages from before that which no
-	// task was made from yet (migration 001 makes them).
+	// list; `needs` is only the `ask: decide` messages from before that, still in
+	// their inbox, which no task was made from yet (migration 001 makes them).
 
 	/** How far back the FYI digest reaches. */
 	const FYI_DAYS = 14;
@@ -867,13 +867,9 @@ export function teamosApi(opts: ApiOptions): Plugin {
 	}
 
 	async function getAttention(member: string) {
-		const ids = new Set<string>();
-		for (const list of [
-			await messagingAdapter.listInbox(member).catch(() => []),
-			await messagingAdapter.listArchives(member).catch(() => []),
-		]) {
-			for (const entry of list) ids.add(entry.id);
-		}
+		const inbox = new Set((await messagingAdapter.listInbox(member).catch(() => [])).map((e) => e.id));
+		const archives = (await messagingAdapter.listArchives(member).catch(() => [])).map((e) => e.id);
+		const ids = new Set([...inbox, ...archives]);
 		// Machine alerts from a system member (e.g. Monitor) are for the agents
 		// on call, never for a human's attention, even if one is misaddressed.
 		const manifest = await readJson(join(teamDir, 'members.json'), { members: [] });
@@ -889,7 +885,8 @@ export function teamosApi(opts: ApiOptions): Plugin {
 			if (m.from === member || m.supersededBy || system.has(m.from)) continue;
 			if (!(m.to ?? []).includes(member) && !(m.cc ?? []).includes(member)) continue;
 			if (m.ask === 'decide' && !m.resolvedBy) {
-				if (tasked.has(m.id)) continue;
+				// Archived is dealt with, even if nobody closed the question.
+				if (tasked.has(m.id) || !inbox.has(m.id)) continue;
 				needs.push({
 					id: m.id,
 					from: m.from,
