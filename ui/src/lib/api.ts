@@ -1,4 +1,5 @@
 import type {
+	AboutRef,
 	Ask,
 	Attention,
 	ChatEvent,
@@ -13,10 +14,13 @@ import type {
 	Message,
 	MessageSummary,
 	MessagingInfo,
+	NewTodo,
+	Priority,
 	Project,
 	SiblingInfo,
 	Thread,
 	TicketCounts,
+	TodoItem,
 } from './types.js';
 import type { LogChunk, LogEntry } from './logs.js';
 
@@ -149,8 +153,6 @@ export interface SendMessageArgs {
 	/** Human senders only; the server refuses it from an agent. */
 	effort?: Effort;
 	ask?: Ask;
-	default?: string;
-	defaultBy?: string;
 }
 
 /**
@@ -199,7 +201,7 @@ export const api = {
 	message: (id: string) => get<Message>(`/api/messages/${encodeURIComponent(id)}`),
 	/** Subject-grouped, reply-chain-resolved view of a member's mailboxes. */
 	threads: (name: string) => get<Thread[]>(`/api/members/${encodeURIComponent(name)}/threads`),
-	/** Open decides put to a member, and their recent FYI digest. */
+	/** A member's recent FYI digest, and any old questions that are not on their task list. */
 	attention: (name: string) => get<Attention>(`/api/members/${encodeURIComponent(name)}/attention`),
 	/** Bodies for a whole thread in one request. */
 	messagesBatch: (ids: string[]) => post<Message[]>('/api/messages/batch', { ids }),
@@ -215,9 +217,25 @@ export const api = {
 		del(`/api/members/${encodeURIComponent(member)}/inbox/${encodeURIComponent(id)}`),
 	deleteArchive: (member: string, id: string) =>
 		del(`/api/members/${encodeURIComponent(member)}/archives/${encodeURIComponent(id)}`),
-	todos: (name: string) => get<{ items: unknown[] }>(`/api/members/${encodeURIComponent(name)}/todos`),
-	updateTodos: (name: string, data: { items: unknown[] }) =>
-		put(`/api/members/${encodeURIComponent(name)}/todos`, data),
+	todos: (name: string) => get<{ items: TodoItem[] }>(`/api/members/${encodeURIComponent(name)}/todos`),
+	addTodo: (name: string, todo: NewTodo) =>
+		post<{ id: string }>(`/api/members/${encodeURIComponent(name)}/todos`, todo),
+	updateTodo: (name: string, id: string, patchBody: { priority?: Priority }) =>
+		patch(`/api/members/${encodeURIComponent(name)}/todos/${encodeURIComponent(id)}`, patchBody),
+	removeTodo: (name: string, id: string) =>
+		del(`/api/members/${encodeURIComponent(name)}/todos/${encodeURIComponent(id)}`),
+	/** Done. An item someone assigned needs the answer, which goes to them. */
+	completeTodo: (name: string, id: string, answer?: string) =>
+		post<{ messageId?: string }>(
+			`/api/members/${encodeURIComponent(name)}/todos/${encodeURIComponent(id)}/complete`,
+			{ answer },
+		),
+	/** Take back a task `from` put on this member's list. */
+	withdrawTodo: (name: string, id: string, from: string, note?: string) =>
+		post<{ messageId?: string }>(
+			`/api/members/${encodeURIComponent(name)}/todos/${encodeURIComponent(id)}/close`,
+			{ from, outcome: 'withdrawn', note },
+		),
 	updateState: (name: string, state: string) => put(`/api/members/${encodeURIComponent(name)}/state`, { state }),
 	schedule: (name: string) => get<{ events: unknown[] }>(`/api/members/${encodeURIComponent(name)}/schedule`),
 	addEvent: (
@@ -282,6 +300,9 @@ export const api = {
 		human: string,
 		continuing?: { continueFrom: string; transcript: ChatTranscriptEntry[] },
 	) => post<ChatSession>('/api/chat/sessions', { member, human, ...continuing }),
+	/** Chat about a message or task: starts a chat, or adds the item to the one already open. */
+	startChatAbout: (member: string, human: string, about: AboutRef) =>
+		post<ChatSession>('/api/chat/sessions', { member, human, about }),
 	chatTurn,
 	/** End a chat: the member wraps up into state and todos, and the transcript is archived unless `persist` is false. */
 	endChat: (id: string, persist = true) =>

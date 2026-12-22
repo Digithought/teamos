@@ -1,8 +1,9 @@
 <script lang="ts">
-import { tick } from 'svelte';
+import { tick, untrack } from 'svelte';
 import { ApiError, api } from '../lib/api.js';
 import { identity } from '../lib/identity.svelte.js';
-import type { ChatGone, ChatSession, ChatStatus, ChatTranscriptEntry } from '../lib/types.js';
+import { chatAbout } from '../lib/tasks.svelte.js';
+import type { AboutRef, ChatAbout, ChatGone, ChatSession, ChatStatus, ChatTranscriptEntry } from '../lib/types.js';
 
 const { name }: { name: string } = $props();
 
@@ -21,6 +22,7 @@ let filed = $state<{ persisted: boolean; messageId?: string; wrappingUp?: boolea
 let cycleNote = $state<string | null>(null);
 let seenCompletions = 0;
 let paneEl = $state<HTMLDivElement | null>(null);
+let composerEl = $state<HTMLTextAreaElement | null>(null);
 let controller: AbortController | null = null;
 /**
  * Set when this tab's chat ended under it: swept, ended in another tab, or lost. `session`
@@ -59,6 +61,11 @@ async function loadStatus() {
 		// same conversation — adopt it rather than offering a second chat the
 		// server would reject.
 		if (status.session && !session) adopt(status.session);
+		// Another tab may have added to what it is about. The list only grows, so a
+		// shorter one is a poll that was already under way when this tab added to it.
+		else if (session && status.session?.id === session.id && status.session.about.length >= session.about.length) {
+			session.about = status.session.about;
+		}
 		// A cycle that finished between polls: the turn stream would have
 		// carried it, but only if a turn happened to be running.
 		const completions = status.session?.cycleCompletions.length ?? 0;
@@ -195,6 +202,49 @@ async function start() {
 	}
 }
 
+/** "Chat about this" was pressed: start a chat on the item, or add it to the one already open. */
+async function openAbout(human: string, about: AboutRef) {
+	starting = true;
+	error = null;
+	filed = null;
+	try {
+		adopt(await api.startChatAbout(name, human, about));
+		cycleNote = null;
+		resend = false;
+		draft = '';
+	} catch (err) {
+		error = err instanceof Error ? err.message : String(err);
+	} finally {
+		starting = false;
+	}
+	await scrollToEnd();
+	composerEl?.focus();
+}
+
+$effect(() => {
+	const human = identity.name;
+	if (!human || chatAbout.pending?.partner !== name) return;
+	untrack(() => {
+		const about = chatAbout.take(name);
+		if (about) void openAbout(human, about);
+	});
+});
+
+const humanOwned = (a: ChatAbout) => a.member === session?.human;
+
+/** Where the thing being talked about can be read in full. */
+function aboutHref(a: ChatAbout): string {
+	if (a.kind === 'task') {
+		return humanOwned(a) ? '#/tasks' : `#/member/${encodeURIComponent(a.member ?? name)}?tab=todos`;
+	}
+	return `#/member/${encodeURIComponent(a.from ?? name)}?msg=${encodeURIComponent(a.messageId ?? '')}`;
+}
+
+function aboutKind(a: ChatAbout): string {
+	if (a.kind === 'message') return `Message from ${a.from ?? name}`;
+	return humanOwned(a) ? `Task from ${a.from ?? name}` : `Task on ${a.member ?? name}'s list`;
+}
+
 async function send() {
 	const text = draft.trim();
 	if (!session || !text || sending) return;
@@ -319,6 +369,10 @@ function onKeydown(e: KeyboardEvent) {
 		</div>
 	{/if}
 
+	{#if error && !session}
+		<div class="chat-error" role="alert">{error}</div>
+	{/if}
+
 	{#if !session && !gone}
 		<div class="start">
 			{#if canChat}
@@ -364,6 +418,16 @@ function onKeydown(e: KeyboardEvent) {
 	{/if}
 
 	{#if session}
+		{#if session.about?.length}
+			<div class="about">
+				<span class="about-label">About</span>
+				<ul>
+					{#each session.about as item (item.kind + (item.todoId ?? item.messageId))}
+						<li><a href={aboutHref(item)}>{item.title}</a> <span class="about-kind">{aboutKind(item)}</span></li>
+					{/each}
+				</ul>
+			</div>
+		{/if}
 		<div class="pane" bind:this={paneEl}>
 			{#if transcript.length === 0 && !streaming}
 				<div class="empty">Say something to {name}</div>
@@ -398,6 +462,7 @@ function onKeydown(e: KeyboardEvent) {
 		<div class="composer">
 			<textarea
 				class="composer-input"
+				bind:this={composerEl}
 				rows="3"
 				placeholder={`Message ${name}... (${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'}+Enter to send)`}
 				bind:value={draft}
@@ -508,6 +573,26 @@ function onKeydown(e: KeyboardEvent) {
 	}
 	.start { display: flex; align-items: center; gap: 0.75rem; }
 	.start-hint { font-size: 0.8rem; color: var(--text-muted); }
+	.about {
+		display: flex;
+		gap: 0.6rem;
+		align-items: baseline;
+		font-size: 0.85rem;
+		border: 1px solid var(--border);
+		border-left: 3px solid var(--ai);
+		border-radius: var(--radius);
+		padding: 0.5rem 0.75rem;
+	}
+	.about-label {
+		font-size: 0.7rem;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
+		color: var(--text-muted);
+	}
+	.about ul { list-style: none; margin: 0; padding: 0; min-width: 0; overflow-wrap: anywhere; }
+	.about a { font-weight: 600; }
+	.about-kind { font-size: 0.75rem; color: var(--text-muted); }
 	.session-bar {
 		display: flex;
 		align-items: center;
@@ -594,4 +679,9 @@ function onKeydown(e: KeyboardEvent) {
 	.cancel-btn:hover, .end-btn:hover { background: var(--bg); color: var(--text); }
 	.discard-btn { border-color: var(--danger); color: var(--danger); }
 	.discard-btn:hover { background: var(--danger); color: var(--on-primary); }
+	@media (max-width: 640px) {
+		/* 16px stops iOS zooming the page when the box takes focus. */
+		.composer-input { font-size: 1rem; min-width: 0; }
+		.start { flex-wrap: wrap; }
+	}
 </style>

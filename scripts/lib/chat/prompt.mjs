@@ -1,8 +1,9 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildInboxSection, buildScheduleSections, buildTodoSection } from '../cycle.mjs';
+import { buildInboxSection, buildScheduleSections, buildTodoSection, buildWaitingSection, waitingLines } from '../cycle.mjs';
 import { buildMemosSection } from '../memos.mjs';
 import { buildToolsPromptSection, formatTimestamp, readTextOrEmpty } from '../util.mjs';
+import { aboutLines } from './about.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TEAMOS_ROOT = join(__dirname, '..', '..', '..');
@@ -29,6 +30,7 @@ const TEAMOS_ROOT = join(__dirname, '..', '..', '..');
  * @param {string} opts.human - Name of the human on the other end
  * @param {Array<{ role: 'human'|'member', text: string, at: string }>} [opts.transcript]
  * @param {Array<{ index: number, at: string, wrappedUp: boolean }>} [opts.breaks] - Where a continued chat resumed
+ * @param {Object[]} [opts.about] - Messages and tasks the human opened the chat on (about.mjs)
  * @param {string[]} [opts.changedFiles] - Member files written since the chat opened
  */
 export async function buildChatPrompt(member, teamDir, adapters = {}, opts = {}) {
@@ -36,7 +38,7 @@ export async function buildChatPrompt(member, teamDir, adapters = {}, opts = {})
 	const rulesFile = join(TEAMOS_ROOT, 'agent-rules', 'chat.md');
 
 	// Memos are marked against the same per-member mark a cycle uses, but a chat never advances it.
-	const [rules, orgDoc, memosSection, projectsDoc, membersDoc, profile, state, todosText, scheduleSections] =
+	const [rules, orgDoc, memosSection, projectsDoc, membersDoc, profile, state, todosText, waiting, scheduleSections] =
 		await Promise.all([
 			readTextOrEmpty(rulesFile),
 			readTextOrEmpty(join(teamDir, 'org.md')),
@@ -46,6 +48,7 @@ export async function buildChatPrompt(member, teamDir, adapters = {}, opts = {})
 			readTextOrEmpty(join(memberDir, 'profile.md')),
 			readTextOrEmpty(join(memberDir, 'state.md')),
 			buildTodoSection(member.name, adapters.tasks),
+			buildWaitingSection(member.name, adapters.tasks),
 			buildScheduleSections(member.name, adapters.schedule),
 		]);
 
@@ -85,6 +88,7 @@ export async function buildChatPrompt(member, teamDir, adapters = {}, opts = {})
 		'## Your TODOs',
 		'',
 		todosText,
+		...waitingLines(waiting),
 		'',
 		'## Due Events',
 		'',
@@ -101,6 +105,7 @@ export async function buildChatPrompt(member, teamDir, adapters = {}, opts = {})
 
 	parts.push('', '## Chat Rules', '', rules);
 	parts.push(...buildChangedFilesSection(opts.changedFiles ?? []));
+	parts.push(...aboutLines(opts.about, opts.human));
 	parts.push('', '## Conversation So Far', '');
 	parts.push(
 		...renderTranscript(opts.transcript ?? [], { human: opts.human, member: member.name, breaks: opts.breaks ?? [] }),
@@ -193,6 +198,7 @@ export function buildWrapUpPrompt({ human, leftovers = [], continued = false }) 
 	lines.push(
 		'- `state.md`: record what was decided or learned that your future self needs. Re-read it first and append; keep it concise.',
 		'- Todos: add what was agreed and is still open; update or complete what this chat settled.',
+		`- Tasks you assigned (**Waiting on Others**): close any this chat settled with \`close_assigned_todo\`, so ${human} is not left with a question already answered.`,
 		'- Anything you said you would do or send: do it now, or make it a todo.',
 	);
 	if (leftovers.length > 0) {
@@ -234,13 +240,16 @@ export function buildDiscardCleanupPrompt({ human, leftovers }) {
  * A continued chat archives only what an earlier record doesn't already hold,
  * as a reply to that record so the two read as one thread in Messages.
  */
-export function buildTranscriptMessage({ member, human, transcript, startedAt, endedAt, breaks = [], replyTo }) {
+export function buildTranscriptMessage({ member, human, transcript, startedAt, endedAt, breaks = [], about = [], replyTo }) {
 	const from = replyTo ? recordedThrough(breaks) : 0;
 	const body = [
 		`Chat session with **${human}** on the dashboard, ${startedAt} → ${endedAt}.`,
 		'',
 		'This is the archived record of the conversation, not a request: the chat instance had your full toolset, and its last turn wrapped up into your state and todos. Re-read the files before you trust what either of you said about them.',
 		...(from > 0 ? ['', `It continues the chat archived as ${replyTo}; only what was said after that is here.`] : []),
+		...(about.length > 0
+			? ['', `It was opened on: ${about.map((a) => `"${a.title}" (${a.kind} ${a.kind === 'task' ? a.todoId : a.messageId})`).join(', ')}.`]
+			: []),
 		'',
 		'---',
 		'',

@@ -59,6 +59,7 @@ import { createMessagingAdapter } from './lib/messaging/index.mjs';
 import { createScheduleAdapter } from './lib/schedule/index.mjs';
 import { DEFAULT_CADENCE_MS, DEFAULT_PRIORITY_WEIGHTS, PRIORITY_ORDER } from './lib/scheduler.mjs';
 import { idleWait, loadSchedulerState, saveSchedulerState } from './lib/state.mjs';
+import { runMigrations } from './lib/migrate.mjs';
 import { createSyncAdapter } from './lib/sync/index.mjs';
 import { createTasksAdapter } from './lib/tasks/index.mjs';
 import { createTriggersAdapter } from './lib/triggers/index.mjs';
@@ -355,13 +356,23 @@ async function main() {
 	// One bag of wake-signal adapters, threaded through work detection, the
 	// cycle prompt and the idle loop. The sync adapter stays separate — it is
 	// not a wake signal and maintenance takes it on its own.
+	const messaging = await createMessagingAdapter(opts.messaging, config, teamDir);
 	const adapters = {
-		messaging: await createMessagingAdapter(opts.messaging, config, teamDir),
-		tasks: await createTasksAdapter(opts.tasks, config, teamDir),
+		messaging,
+		tasks: await createTasksAdapter(opts.tasks, config, teamDir, { messaging }),
 		schedule: await createScheduleAdapter(opts.schedule, config, teamDir),
 		triggers: await createTriggersAdapter(opts.triggers, config, teamDir, repoRoot),
 		watches: await createWatchesAdapter(opts.watches, config, teamDir, repoRoot),
 	};
+
+	// ── Upgrade the team's files ─────────────────────────────────────────────
+	// Everything also works on files that haven't been upgraded, so a failed step
+	// is reported and retried at the next start rather than stopping the team.
+	try {
+		await runMigrations({ teamDir, dryRun: opts.dryRun, log: (line) => console.log(`[migrate] ${line}`) });
+	} catch (err) {
+		console.error(`[migrate] Failed, carrying on without it: ${err.message}`);
+	}
 
 	// ── Load members ─────────────────────────────────────────────────────────
 	const allMembers = await loadMembers(teamDir);

@@ -13,9 +13,9 @@ export interface MemberSummary {
 }
 
 /**
- * What a message to a human wants from them. `decide`: one question whose
- * `default` goes ahead after `defaultBy`. `fyi`: nothing needed. Absent on
- * replies and on mail from before the rule (untagged).
+ * What a message to a human wants from them. `fyi`: nothing needed. `decide`:
+ * a question from before questions were assigned tasks; it still loads and can
+ * be answered, but can no longer be sent. Absent on replies and untagged mail.
  */
 export type Ask = 'decide' | 'fyi';
 
@@ -29,7 +29,7 @@ export interface AskState {
 	defaultBy?: string;
 	resolves?: string;
 	resolvedBy?: string;
-	resolution?: 'answered' | 'default-applied';
+	resolution?: 'answered' | 'default-applied' | 'withdrawn';
 	/** decide only: the sender paged the human's phone. */
 	urgent?: boolean;
 }
@@ -101,7 +101,7 @@ export interface Thread {
 	messages: ThreadMessage[];
 }
 
-/** An open `decide` put to the viewed member. */
+/** An open `decide` from before assigned tasks, which no task was made from yet. */
 export interface NeedsItem {
 	id: string;
 	from: string;
@@ -146,6 +146,22 @@ export interface ChatTranscriptEntry {
 	at: string;
 }
 
+/** What a chat can be opened on: a message, or a task on some member's list. */
+export type AboutRef = { messageId: string } | { member: string; todoId: string };
+
+export interface ChatAbout {
+	kind: 'message' | 'task';
+	title: string;
+	/** The message, or the one the task is linked to. */
+	messageId?: string;
+	/** Whose list the task is on. */
+	member?: string;
+	todoId?: string;
+	/** Who sent the message or assigned the task. */
+	from?: string;
+	at: string;
+}
+
 export interface ChatSession {
 	id: string;
 	member: string;
@@ -162,6 +178,8 @@ export interface ChatSession {
 	breaks: { index: number; at: string; wrappedUp: boolean }[];
 	/** The chat this one continues, and the archived record it threads onto. */
 	continues: { id: string; messageId: string | null; at: string } | null;
+	/** Messages and tasks the human opened it on, oldest first. */
+	about: ChatAbout[];
 	/** Cycles of this member that finished while the chat was open. */
 	cycleCompletions: { at: string; exitCode: number }[];
 }
@@ -222,14 +240,40 @@ export interface MessagingInfo {
 	adapter: string;
 }
 
+export const PRIORITIES = ['pressing', 'today', 'thisWeek', 'later'] as const;
+export type Priority = (typeof PRIORITIES)[number];
+
 export interface TodoItem {
+	id: string;
 	title: string;
-	priority: string;
-	status?: string;
+	priority: Priority;
+	status?: 'blocked';
 	notes?: string;
 	description?: string;
 	projectCode?: string;
 	effort?: Effort;
+	/** Who assigned it. Completing it sends them the answer. Absent on the owner's own items. */
+	from?: string;
+	createdAt?: string;
+	/** The thread it belongs to; the answer is a reply there. */
+	messageId?: string;
+	/** What the asker does if there is no answer by `defaultBy`. */
+	default?: string;
+	defaultBy?: string;
+	/** The asker paged the human's phone. */
+	urgent?: boolean;
+	/** `defaultBy` has passed: the asker may go ahead with the default. */
+	overdue?: boolean;
+}
+
+/** `from` other than the list's owner makes it an assigned task. */
+export interface NewTodo {
+	title: string;
+	priority: Priority;
+	description?: string;
+	projectCode?: string;
+	effort?: Effort;
+	from?: string;
 }
 
 export interface ScheduleEvent {

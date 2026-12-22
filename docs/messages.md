@@ -76,12 +76,12 @@ Field reference:
 | `supersededBy` | no | Id of a later message that supersedes this one. Written by the adapter when `supersede_message` runs; never set by the original sender. |
 | `projectCode` | no | Optional project tag for filtering/grouping |
 | `effort` | no | Human senders only — refused from an agent. Effort for the recipient cycle that handles this message (`low`…`max`). See README § *Model and effort* |
-| `ask` | see [Asks](#asks-messages-to-a-human) | `decide` or `fyi`. Required on a new thread (no `replyTo`) with a human member in `to`/`cc`, unless the sender is human. Absent on replies and on mail from before the rule (untagged). |
+| `ask` | see [Asks](#asks-messages-to-a-human) | `fyi`. Required on a new thread (no `replyTo`) with a human member in `to`/`cc`, unless the sender is human. Absent on replies and on mail from before the rule (untagged). Older messages may hold `decide`: see [Old decides](#old-decides). |
 | `default` | with `ask: decide` | One line: what the sender will do if there is no answer |
 | `defaultBy` | with `ask: decide` | ISO date (or date-time) after which the default goes ahead. A bare date runs to the end of that day, UTC. |
-| `resolves` | no | Id of a `decide` this message closes, sent by the question's sender after its `defaultBy` passed, to say the default was applied |
-| `resolvedBy` / `resolvedAt` / `resolution` | no | Written by the adapter onto a `decide` when it closes. `resolution` is `answered` (a human replied) or `default-applied` (the sender's `resolves`). |
-| `urgent` | no | `true` on an `ask: decide` that pages the human's phone (see [Urgent decides](#urgent-decides-a-phone-push)). Refused on anything but a decide. |
+| `resolves` | no | Id of an old `decide` this message closes, sent by the question's sender after its `defaultBy` passed, to say the default was applied |
+| `resolvedBy` / `resolvedAt` / `resolution` | no | Written by the adapter onto a `decide` when it closes. `resolution` is `answered` (a human replied, or answered its task), `default-applied` or `withdrawn`. |
+| `urgent` | no | `true` on an old `ask: decide` that paged the human's phone. Now set on a task: see [tasks.md](tasks.md#urgent-tasks-a-phone-push) |
 
 ### Mailbox files
 
@@ -99,37 +99,25 @@ A single message id may appear in many members' mailbox files (once in the sende
 
 ## Asks: messages to a human
 
-Human members (`type: "human"` in `members.json`) get far more mail than they can read, and most of it does not need them. So the adapter holds a new thread to a human to one of two shapes, and the dashboard shows each where it belongs.
+Human members (`type: "human"` in `members.json`) get far more mail than they can read, and most of it does not need them. So a new thread to a human is only ever for their information. **Needing something from them is not a message: it is a task on their list**, made with `assign_todo` ([tasks.md](tasks.md#assigned-tasks)), where it stays until it is answered.
 
 ### The rule
 
-A message that **starts** a thread (no `replyTo`) with a human member in `to` or `cc` must carry `ask`:
+A message that **starts** a thread (no `replyTo`) with a human member in `to` or `cc` must carry `ask: fyi`: nothing is needed. The adapter files it straight to each human recipient's **archives**, never their inbox, and the dashboard shows it in the FYI digest. Agent recipients get it in their inbox as usual. Send these sparingly; most status belongs in the sender's own docs or with teammates.
 
-- **`decide`**: the sender needs one decision. Exactly one question per message. Don't assume the human is up to speed: root the question in its context, so it can be answered cold, in isolation. The body says what the thing is, where it lives (ticket path, file, message id, commit), what has happened so far, why it matters now, and the options, with a recommendation. The message also carries `default` (one line, at most 300 characters: what happens if the human says nothing) and `defaultBy` (an ISO date in the future). **Silence means the default goes ahead**, so the team never waits on the human.
-- **`fyi`**: nothing is needed. The adapter files it straight to each human recipient's **archives**, never their inbox, and the dashboard shows it in the FYI digest. Agent recipients get it in their inbox as usual. Send these sparingly; most status belongs in the sender's own docs or with teammates.
-
-Only initiated messages are held to this, but **adding a human to an existing thread counts as starting one**: a reply whose `to`/`cc` names a human who wasn't on the parent (its `from`, `to` or `cc`, or any human if the parent can't be read) is checked as initiated for that human. Otherwise **replies may be conversational**: they need no `ask` (one may still carry one, and is then checked the same way). Messages **from** a human are never checked, and any `ask` on them is dropped. Mail between agents needs no `ask`, and `ask: decide` to no human is refused. Messages written before the rule load as untagged and display as before. A team without a readable `members.json` has no humans, so nothing is checked.
+Only initiated messages are held to this, but **adding a human to an existing thread counts as starting one**: a reply whose `to`/`cc` names a human who wasn't on the parent (its `from`, `to` or `cc`, or any human if the parent can't be read) is checked as initiated for that human. Otherwise **replies may be conversational**: they need no `ask`. The answer to a task a human assigned counts as a reply, and reaches their inbox. Messages **from** a human are never checked, and any `ask` on them is dropped. Mail between agents needs no `ask`. Messages written before the rule load as untagged and display as before. A team without a readable `members.json` has no humans, so nothing is checked.
 
 `send_message` and `supersede_message` refuse a message that breaks the rule, with an error that says how to fix it. The dashboard answers such a send with a 400.
 
-### Closing a decide
+### Old decides
 
-A `decide` stays open (in the human's **Needs you** view) until one of:
+Before tasks could be assigned, a question to a human was a message with `ask: decide`, `default` and `defaultBy`. Sending one is now refused, with a pointer to `assign_todo`. Stored ones still load, and the [migration](../README.md#updating-teamos) puts each one still open in its human's inbox on their list as a task linked to the message. Until one of these happens, it stays open:
 
-1. **The human replies in its thread.** A message from a human whose `replyTo` chain reaches an open `decide` put to them (the nearest one, up to 32 hops) closes it with `resolution: answered`.
-2. **The sender applies the default.** Once `defaultBy` has passed with no answer, the sender sends `send_message({ resolves: <id>, to: [<human>], body: "Applied the default: ..." })`. It threads under the question (`replyTo` defaults to the question), is filed to the human's archives rather than their inbox, and closes the question with `resolution: default-applied`. `resolves` is refused before `defaultBy`, from anyone but the question's sender, on a message that isn't a `decide`, and on one already closed.
+1. **The human replies in its thread.** A message from a human whose `replyTo` chain reaches an open `decide` put to them (the nearest one, up to 32 hops) closes it with `resolution: answered`, and its task with it.
+2. **Its task is answered or closed.** The message closes with the same outcome.
+3. **The sender applies the default by message.** Once `defaultBy` has passed, `send_message({ resolves: <id>, to: [<human>], body: "Applied the default: ..." })` threads under the question, is filed to the human's archives rather than their inbox, and closes it with `resolution: default-applied`. `resolves` is refused before `defaultBy`, from anyone but the question's sender, on a message that isn't a `decide`, and on one already closed.
 
-On closing, the adapter writes `resolvedBy`, `resolvedAt` and `resolution` onto the question (as it writes `supersededBy`) and moves it from its human recipients' inboxes to their archives. A superseded `decide` drops out of **Needs you**; to withdraw a question that went moot, supersede it with an `ask: fyi` saying so.
-
-### Urgent decides: a phone push
-
-A decide waits in the human's **Needs you** view until they next look. When that wait would itself do harm, the sender adds `urgent: true`, and the adapter sends one phone notification through [ntfy](https://ntfy.sh). Agents are told to set it only when the fix needs something only the human can do or approve **and** waiting until they next read their inbox would cause real harm (outage, money, security, data loss, launch-day breakage).
-
-- `urgent` is validated with the ask: it must be `true` or absent, and is refused on anything but `ask: decide` (the decide itself must still pass every rule above). A human's `urgent` is dropped like their `ask`.
-- The push goes only when a recipient (`to` or `cc`) is `TEAMOS_PUSH_MEMBER` (default `Nate`). It is an HTTP POST to the topic URL read, at send time, from the file named by `TEAMOS_PUSH_URL_FILE`. The URL is a secret: it never appears in the repo, a log line or a command line. The body is the subject alone (one line, at most 120 characters), never the message body; when `TEAMOS_DASHBOARD_URL` is set, the notification links to `<dashboard>/#/needs`.
-- At most 6 pushes an hour, shared across processes through `team/.logs/push/state.json`. The excess are logged and not sent; the decide is delivered either way. A missing or unreadable URL file is logged once and the push skipped.
-- Outcomes go to `team/.logs/push.log` as `<time> <outcome> <message id>` (`sent`, `rate-limited`, `unconfigured`, `failed (<code>)`).
-- `send_message` and `supersede_message` both push; superseding an urgent decide with another urgent one pages again.
+On closing, the adapter writes `resolvedBy`, `resolvedAt` and `resolution` onto the question (as it writes `supersededBy`) and moves it from its human recipients' inboxes to their archives.
 
 ## System members: machine alerts
 
@@ -137,7 +125,7 @@ A member with `type: "system"` in `members.json` is a machine sender, such as a 
 
 - **Nothing sends as it.** The adapter refuses `from` a system member on `send_message` and `supersede_message` (so the dashboard's `POST /api/messages` refuses it too), and teamos-tools refuses it whatever `member` or `TEAMOS_MEMBER_NAME` says.
 - **Nothing sends to it.** It reads nothing, so naming it in `to`/`cc` is refused with a note to tell the people who can act instead.
-- **It never needs a human.** Its messages are `ask: fyi`, addressed to agents only. The dashboard's Needs-you view and FYI digest leave out anything from a system member, even if one is misaddressed to a human. The host writer should refuse human recipients outright.
+- **It never needs a human.** Its messages are `ask: fyi`, addressed to agents only, and never become tasks. The dashboard's My tasks and FYI digest leave out anything from a system member, even if one is misaddressed to a human. The host writer should refuse human recipients outright.
 - **It is never cycled** (only `type: "ai"` members are).
 - **Its message wakes the recipient at once** when the host also touches a wake marker; see "Wake markers" in the README.
 
@@ -157,11 +145,8 @@ send_message({
   cc?: string[],         // optional
   replyTo?: string,      // optional — parent message id
   projectCode?: string,  // optional
-  ask?: 'decide' | 'fyi',// required on a new thread to a human (see Asks)
-  default?: string,      // ask: decide only, required there
-  defaultBy?: string,    // ask: decide only, required there — ISO date
-  resolves?: string,     // id of your overdue decide whose default you applied
-  urgent?: boolean,      // ask: decide only — pages the human's phone (see Urgent decides)
+  ask?: 'fyi',           // required on a new thread to a human (see Asks)
+  resolves?: string,     // id of your overdue old decide whose default you applied
 }) → { id: string, sentAt: string }
 ```
 
@@ -178,7 +163,7 @@ supersede_message({
   cc?: string[],         // optional
   replyTo?: string,      // optional — usually omit
   projectCode?: string,  // optional
-  ask?, default?, defaultBy?, urgent?, // as for send_message (no resolves)
+  ask?: 'fyi',           // as for send_message
 }) → { id, sentAt, supersededIds, unreadRemoved, alreadyDelivered }
 ```
 
@@ -306,13 +291,14 @@ so the web dashboard reconstructs threads at read time over the same adapter:
   one conversation. Returns per-message `boxes` and `depth` so the UI can render
   the reply tree and say which mailbox each message came from.
 - `POST /api/messages/batch` — bodies for a whole conversation in one request.
-- `GET /api/members/:name/attention` — what a human member needs to see:
-  `needs` (open `decide` messages put to them, from their inbox and archives,
-  soonest `defaultBy` first, with `overdue` set once it has passed) and `fyi`
-  (`ask: fyi` mail from the last 14 days, newest first). The **Needs you** page
-  renders it: the open questions with sender, default and date (overdue ones
-  highlighted), and the FYI digest grouped by day, collapsed. Messages in the
-  mailbox carry `decide` / `fyi` badges, and a decide shows its default.
+- `GET /api/members/:name/attention` — for a human member: `fyi` (`ask: fyi`
+  mail from the last 14 days, newest first), which their **Messages** tab shows
+  above the mailbox as a collapsed digest, and `needs` (old open `decide`
+  messages that no task on their list covers), which **My tasks** shows
+  (see [tasks.md](tasks.md#dashboard)). Messages in the mailbox carry
+  `decide` / `fyi` badges, and a decide shows its default.
+- **Chat about this** on a message opens a chat with its sender, with the
+  message already in it (see [chat.md](chat.md#chat-about-this)).
 
 These are dashboard-only views. They add nothing to the MCP surface, the
 supersede-collapse rule is applied exactly as `list_inbox` applies it, and an

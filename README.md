@@ -29,6 +29,8 @@ teamos/
 ├── scripts/
 │   ├── run.mjs                  # Entry point — CLI parsing, main loop (slim)
 │   ├── init.mjs                 # Project initialization
+│   ├── migrate.mjs              # Upgrade a team's files by hand (the loop does it at startup)
+│   ├── todo.mjs                 # Task lists from the command line
 │   ├── detach.mjs               # Package removal
 │   └── lib/
 │       ├── util.mjs             # Path helpers, time formatting, stop-file check
@@ -38,6 +40,9 @@ teamos/
 │       ├── work-detection.mjs   # Member loading, work scanning, system-event injection
 │       ├── cycle.mjs            # Cycle/pass execution, prompt building
 │       ├── maintenance.mjs      # Housekeeping, clerk invocation, efficiency
+│       ├── lock.mjs             # Cross-process lock files
+│       ├── migrate.mjs          # Migration runner + team/schema.json
+│       ├── migrations/          # Numbered steps, NNN-name.mjs
 │       ├── logs.mjs             # Read-only log listing/reading for the dashboard's Logs tab
 │       ├── memos.mjs            # Memo rendering + per-member seen marks
 │       ├── agents/
@@ -51,7 +56,9 @@ teamos/
 │       │   └── mcp-server.mjs   # Stdio MCP server exposing messaging + task + schedule tools
 │       ├── tasks/
 │       │   ├── index.mjs        # Interface + factory
-│       │   └── file.mjs         # File-backed todo.json adapter
+│       │   ├── file.mjs         # File-backed todo.json adapter
+│       │   ├── store.mjs        # Locked, atomic todo.json reads and writes
+│       │   └── deadline.mjs     # default / defaultBy rules
 │       ├── schedule/
 │       │   ├── index.mjs        # Interface + factory
 │       │   └── file.mjs         # File-backed schedule.json adapter + recurrence advancement
@@ -62,6 +69,7 @@ teamos/
 │       │   ├── index.mjs        # Interface + factory
 │       │   └── file.mjs         # File-backed watched.json adapter + probe runner
 │       ├── chat/
+│       │   ├── about.mjs        # "Chat about this": the item a chat was opened on
 │       │   ├── prompt.mjs       # Chat prompt assembly + transcript rendering
 │       │   └── session.mjs      # Live chat sessions for the dashboard
 │       └── sync/
@@ -93,13 +101,14 @@ team/
 ├── members.json         # Member manifest
 ├── projects.json        # Goals and projects
 ├── memos.json           # Timely information for all members (seen marks in .logs/memos/)
+├── schema.json          # Version of these files; written by migrations
 ├── messages/            # Master store — one file per message
 │   └── <id>.md
 ├── members/
 │   └── [memberName]/
 │       ├── profile.md       # Member description
 │       ├── state.md         # Current state of work
-│       ├── todo.json        # Task list
+│       ├── todo.json        # Task list, including what others assigned
 │       ├── schedule.json
 │       ├── triggers.json    # Commit-trigger subscriptions + last-seen SHA
 │       ├── watched.json     # Watch subscriptions (observations live in team/.logs/watches/)
@@ -108,7 +117,7 @@ team/
 │       └── archives.json    # { items: [...] } — handled / archived mail
 ├── data/                # Shared data artifacts
 ├── docs/                # Shared documentation
-├── archives/            # Archived org-level items (memos, projects)
+├── archives/            # Archived org-level items (memos, projects), and files as they were before a migration
 └── .logs/               # Agent execution logs (git-ignored)
 ```
 
@@ -388,11 +397,32 @@ pressing  →  today  →  thisWeek  →  later
 
 The runner uses a weighted fair scheduler to allocate cycles across priorities. Higher-weight priorities receive proportionally more cycles, but lower priorities are never starved. See the Loop Mode section for weight details.
 
+## Updating teamos
+
+When a new version changes what the files under `team/` hold, a migration brings an existing team up to date. **The loop runs any that are due at startup**, before its first pass, so updating is: pull the new version, then restart the loop. To look first, or to run them yourself with the loop stopped:
+
+```bash
+node teamos/scripts/migrate.mjs --dry-run   # say what would change; write nothing
+node teamos/scripts/migrate.mjs
+```
+
+- `team/schema.json` holds the version, the number of the last step that ran. No file means 0. `init.mjs` writes the latest for a new team.
+- Each file is copied to `team/archives/migrations/<step>/` before a step changes it.
+- If a step fails, the version stays at the last one that finished, the loop logs the error and carries on, and the step runs again at the next start. The code reads files from before and after a step.
+- `run.mjs --dry-run` only says what is due.
+
+| Step | What it does |
+|---|---|
+| `001-decides-to-tasks` | Puts each open question in a human's inbox (an `ask: decide` message) on their task list, linked to the message. An archived one counts as dealt with. Overdue ones then wake the member who asked, to apply the default |
+
+To add a step, create `scripts/lib/migrations/NNN-name.mjs` with the next number; the rules it must keep are at the top of `scripts/lib/migrate.mjs`.
+
 ## Work Detection
 
 A member is given a cycle when any of these are true:
 - Their inbox has a message at or above the current priority level — mail addressed To them counts as `pressing`, mail on which they are only Cc'd as `today` (see `teamos/docs/messages.md`)
 - They have **todo items** at or above the current priority level (checked via the tasks adapter's `hasActionableTodos` contract)
+- They **assigned a task** whose `defaultBy` has passed with no answer, which is `today` work: they apply the default (see `teamos/docs/tasks.md`)
 - They have **schedule events** that are due
 - They have **commit triggers** matching new host-repo commits at or above the current priority level (checked via the triggers adapter's `hasPendingMatches` contract — see `teamos/docs/triggers.md`)
 - They have **watches** whose probe result changed since they were last woken, at or above the current priority level (checked via the watches adapter's `hasPendingObservations` contract — see `teamos/docs/watches.md`)
@@ -405,16 +435,18 @@ During a cycle, the agent:
 2. Processes inbox messages — reads them via MCP and calls `archive_message` for each one it has fully handled. Anything left in the inbox carries to the next cycle.
 3. Performs one unit of work at the current priority
 4. Updates state.md with what was accomplished
-5. Maintains todos through MCP tools — `complete_todo` / `update_todo` / `add_todo`. The cycle prompt already lists the member's open todos, so `list_todos` is only needed after several mutations.
+5. Maintains todos through MCP tools — `complete_todo` / `update_todo` / `add_todo`. An item another member assigned is completed with an answer, which is sent to them. The cycle prompt already lists the member's open todos and what they are waiting on from others, so `list_todos` is only needed after several mutations.
 
 A unit of work can include:
 - Maintaining TODOs or schedule
 - Advancing a project by a modest increment
 - Building a tool (JS/TS library) for self or team
-- Sending messages to other members via `send_message`
+- Asking another member for something via `assign_todo`, or sending messages via `send_message`
 - Outputting artifacts to `team/data/` or `team/docs/`
 
 ## Member Communication
+
+**Need something from someone: a task on their list** (`assign_todo`, see [docs/tasks.md](docs/tasks.md#assigned-tasks)). **Discussion, or something they should know: a message.**
 
 Messages behave like email — `from`, `to`, `cc`, `subject`, `body`, and an optional `replyTo` back-pointer that forms a thread. Every message is stored once in `team/messages/<id>.md` with YAML frontmatter; per-member mailboxes (`inbox.json`, `sent.json`, `archives.json`) are lists of message ids.
 
@@ -422,7 +454,7 @@ Agents interact with messages exclusively through MCP tools — they never touch
 
 | Tool | Purpose |
 |---|---|
-| `send_message` | Send to one or more members. `subject` required on new threads; replies may omit it and the adapter derives `Re: <parent>`. A new thread to a human member needs `ask: "decide"` (with `default` and `defaultBy`) or `ask: "fyi"`; see [docs/messages.md](docs/messages.md#asks-messages-to-a-human). |
+| `send_message` | Send to one or more members. `subject` required on new threads; replies may omit it and the adapter derives `Re: <parent>`. A new thread to a human member needs `ask: "fyi"`; see [docs/messages.md](docs/messages.md#asks-messages-to-a-human). |
 | `supersede_message` | Send a new message that consolidates / replaces one or more earlier messages YOU sent. Predecessors are silently removed from recipient inboxes when still unread. The new `to`+`cc` must cover every recipient any predecessor reached. |
 | `read_message` | Fetch any message by id. The immediate parent is inlined as `parent` (one hop); walk further back via `parent.replyTo`. |
 | `list_inbox` / `list_sent` / `list_archives` | Summaries (newest first) of the member's mailboxes. `list_sent` accepts an optional `to: [<member>, ...]` filter — call it before composing to recipients you have already messaged this cycle so you can spot threads to consolidate. |
@@ -485,7 +517,7 @@ All adapters implement the stable MCP contract documented in `teamos/docs/messag
 |---|---|---|
 | `file` | `--tasks file` | Per-member open todo list at `team/members/<name>/todo.json`. Only holds incomplete items — completion removes the item. Exposed through the same MCP server as messaging. |
 
-All adapters implement the stable MCP contract documented in `teamos/docs/tasks.md`: `list_todos`, `add_todo`, `update_todo`, `complete_todo`. A future GitHub Issues / Linear / Jira adapter can drop in without changing the agent contract — agents treat ids as opaque strings.
+All adapters implement the stable MCP contract documented in `teamos/docs/tasks.md`: `list_todos`, `add_todo`, `update_todo`, `complete_todo`, `assign_todo`, `list_assigned_todos`, `close_assigned_todo`. A future GitHub Issues / Linear / Jira adapter can drop in without changing the agent contract — agents treat ids as opaque strings.
 
 ### Schedule Adapters
 
@@ -749,6 +781,10 @@ npm run dev
 
 The dashboard starts on `http://localhost:3003` by default.
 
+### My tasks
+
+**My tasks** in the navigation bar is what the team needs from you, plus your own list; the badge counts it. Each question shows who asked, what they will do if you don't answer, and when. **Answer** sends your reply to whoever asked and closes it; **Chat about this** opens a chat with them about it. See `teamos/docs/tasks.md`.
+
 ### Messages view
 
 A member's **Messages** tab is a threaded mail reader, not a flat list. The
@@ -773,6 +809,9 @@ people — a working inbox is ninety rows of `Re: ...` whose parents sit in
 - **Superseded messages** stay visible in-thread with their marker rather than
   vanishing; `supersedes` / `supersededBy` are rendered as badges.
 
+On a human member's tab, FYI messages from the last 14 days sit above the mailbox
+in a collapsed digest. **Chat about this** on a message opens a chat with its sender.
+
 Archive, unarchive, delete, reply and reply-all act on a single message;
 **Archive thread** clears every unhandled message in the conversation at once.
 Deep links (`#/member/<name>?msg=<id>`) select the containing conversation and
@@ -786,7 +825,7 @@ adding nothing to the agent-facing contract.
 
 A member's **Chat** tab holds a live conversation with that member. Starting a chat spawns a fresh agent with the same context and the same tools a cycle gets — profile, state, todos, schedule, inbox, MCP servers — minus the "do a unit of work now" framing. It does **not** attach to a running cycle, and it does not defer one: scheduled cycles keep their cadence while a chat is open, and the pane's mid-cycle banner is informational, not a wait.
 
-A chat instance can act on what the conversation decides. Two instances of one member writing at once is safe enough without a lock: Claude's file tools already reject a write to a file that changed since it was read, which covers `state.md` and `profile.md`, and the JSON collections re-read immediately before every additive write. When a cycle of that member finishes mid-chat the pane says so, and the next turn's prompt lists what changed so the member re-reads instead of answering from a stale picture. Ending a chat still files the whole transcript to the member's inbox — as the record, not as a work queue. `teamos/docs/chat.md` has the full design, the residual (semantic) risk, the account configuration, and the failure modes.
+A chat instance can act on what the conversation decides. Two instances of one member can write at once safely enough: Claude's file tools already reject a write to a file that changed since it was read, which covers `state.md` and `profile.md`, `todo.json` is locked for each change, and the other JSON collections re-read immediately before every additive write. When a cycle of that member finishes mid-chat the pane says so, and the next turn's prompt lists what changed so the member re-reads instead of answering from a stale picture. Ending a chat still files the whole transcript to the member's inbox — as the record, not as a work queue. `teamos/docs/chat.md` has the full design, the residual (semantic) risk, the account configuration, and the failure modes.
 
 Because chat spawns agent processes, the dashboard's binding is now load-bearing: keep the port on a tailnet or behind the auth proxy, never on a public interface. See **Authentication** below and `teamos/docs/auth.md`.
 

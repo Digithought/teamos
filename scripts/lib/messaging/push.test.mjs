@@ -43,7 +43,7 @@ async function setup(dir) {
 	return { TEAMOS_PUSH_URL_FILE: urlFile, TEAMOS_DASHBOARD_URL: 'http://100.87.107.51:3005/' };
 }
 
-test('an urgent decide to Nate is pushed once: subject only, with a link to Needs you', async () => {
+test('an urgent task for Nate is pushed once: title only, with a link to My tasks', async () => {
 	await withDir(async (dir) => {
 		const env = await setup(dir);
 		const fetchImpl = fakeFetch();
@@ -53,7 +53,7 @@ test('an urgent decide to Nate is pushed once: subject only, with a link to Need
 		assert.equal(call.url, SECRET);
 		assert.equal(call.method, 'POST');
 		assert.equal(call.body, 'Production is down: approve the rollback?');
-		assert.equal(call.headers.Click, 'http://100.87.107.51:3005/#/needs');
+		assert.equal(call.headers.Click, 'http://100.87.107.51:3005/#/tasks');
 
 		const log = await readFile(join(dir, '.logs', 'push.log'), 'utf-8');
 		assert.match(log, /sent m1/);
@@ -73,7 +73,7 @@ test('a long subject is cut to one line of at most 120 characters', async () => 
 	});
 });
 
-test('only an urgent decide to the push member is pushed', async () => {
+test('only an urgent question to the push member is pushed', async () => {
 	await withDir(async (dir) => {
 		const env = await setup(dir);
 		const fetchImpl = fakeFetch();

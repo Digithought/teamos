@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { defaultDeadline, FileMessagingAdapter, isOverdue, MessageValidationError } from './file.mjs';
+import { FileTasksAdapter } from '../tasks/file.mjs';
+import { FileMessagingAdapter, MessageValidationError } from './file.mjs';
 
 // Nate is the human; Ada and Bo are agents.
 async function withTeam(fn) {
@@ -24,25 +25,37 @@ async function withTeam(fn) {
 const isoDate = (offsetDays) => new Date(Date.now() + offsetDays * 86400000).toISOString().slice(0, 10);
 const FUTURE = isoDate(3);
 
-const decide = (extra = {}) => ({
-	from: 'Ada',
-	to: ['Nate'],
-	subject: 'Drop the legacy importer?',
-	body: 'Context... Options... I recommend dropping it.',
-	ask: 'decide',
+let legacySeq = 0;
+
+/**
+ * Store a `decide`, the way a question was put before questions were tasks.
+ * Sending one is refused now, but real teams still have open ones.
+ */
+async function storeDecide(dir, { from = 'Ada', to = ['Nate'], cc, subject = 'Drop the legacy importer?', defaultBy = FUTURE, extra = [] } = {}) {
+	const id = `2026-11-01T00-00-00.000Z-d${String(legacySeq++).padStart(3, '0')}`;
+	const lines = [`id: ${id}`, `from: ${from}`, `to: [${to.join(', ')}]`];
+	if (cc) lines.push(`cc: [${cc.join(', ')}]`);
+	lines.push(`subject: ${subject}`, 'sentAt: 2026-11-01T00:00:00.000Z', 'ask: decide', 'default: Drop it', `defaultBy: ${defaultBy}`, ...extra);
+	await mkdir(join(dir, 'messages'), { recursive: true });
+	await writeFile(join(dir, 'messages', `${id}.md`), `---\n${lines.join('\n')}\n---\n\nContext... Options... I recommend dropping it.\n`, 'utf-8');
+	for (const member of [...to, ...(cc ?? [])]) {
+		const path = join(dir, 'members', member, 'inbox.json');
+		await mkdir(join(dir, 'members', member), { recursive: true });
+		const items = await readFile(path, 'utf-8').then((raw) => JSON.parse(raw).items, () => []);
+		await writeFile(path, JSON.stringify({ items: [...items, id] }), 'utf-8');
+	}
+	return id;
+}
+
+const task = (extra = {}) => ({
+	member: 'Nate',
+	title: 'Drop the legacy importer?',
+	priority: 'thisWeek',
+	description: 'Context... Options... I recommend dropping it.',
 	default: 'Drop it',
 	defaultBy: FUTURE,
 	...extra,
 });
-
-/** Write a decide whose defaultBy has already passed (sending one is refused). */
-async function overdueDecide(adapter, dir) {
-	const { id } = await adapter.sendMessage(decide());
-	const path = join(dir, 'messages', `${id}.md`);
-	const raw = await readFile(path, 'utf-8');
-	await writeFile(path, raw.replace(`defaultBy: ${FUTURE}`, `defaultBy: ${isoDate(-2)}`), 'utf-8');
-	return id;
-}
 
 async function rejects(promise, pattern) {
 	await assert.rejects(promise, (err) => {
@@ -57,7 +70,7 @@ test('an initiated message to a human without ask is refused, saying how to fix 
 	await withTeam(async (adapter) => {
 		await rejects(
 			adapter.sendMessage({ from: 'Ada', to: ['Nate'], subject: 'Status', body: 'All green' }),
-			/Nate is a human member[\s\S]*ask: "decide"[\s\S]*ask: "fyi"/,
+			/Nate is a human member[\s\S]*assign_todo[\s\S]*ask: "fyi"/,
 		);
 		// Cc counts too.
 		await rejects(
@@ -71,41 +84,24 @@ test('an initiated message to a human without ask is refused, saying how to fix 
 
 test('an unknown ask value is refused', async () => {
 	await withTeam(async (adapter) => {
-		await rejects(adapter.sendMessage(decide({ ask: 'urgent' })), /ask must be "decide" or "fyi"/);
+		await rejects(
+			adapter.sendMessage({ from: 'Ada', to: ['Nate'], subject: 's', body: 'b', ask: 'urgent' }),
+			/ask must be "fyi" or left out/,
+		);
 	});
 });
 
-test('a decide without default or defaultBy, or with a bad or past defaultBy, is refused', async () => {
-	await withTeam(async (adapter) => {
-		await rejects(adapter.sendMessage(decide({ default: undefined })), /needs `default`/);
-		await rejects(adapter.sendMessage(decide({ default: '  ' })), /needs `default`/);
-		await rejects(adapter.sendMessage(decide({ defaultBy: undefined })), /needs `defaultBy`/);
-		await rejects(adapter.sendMessage(decide({ defaultBy: 'next friday' })), /must be an ISO date/);
-		await rejects(adapter.sendMessage(decide({ defaultBy: isoDate(-1) })), /already passed/);
-		await rejects(adapter.sendMessage(decide({ default: 'x'.repeat(301) })), /one line/);
-	});
-});
-
-test('a decide to agents only, or default on an fyi, is refused', async () => {
-	await withTeam(async (adapter) => {
-		await rejects(adapter.sendMessage(decide({ to: ['Bo'] })), /no recipient is human/);
-		await rejects(adapter.sendMessage(decide({ ask: 'fyi' })), /only apply to ask: "decide"/);
-	});
-});
-
-test('a valid decide is stored and delivered to the human inbox', async () => {
-	await withTeam(async (adapter) => {
-		const { id } = await adapter.sendMessage(decide({ default: 'Drop it\nfrom: Nate' }));
-		const msg = await adapter.readMessage(id);
-		assert.equal(msg.ask, 'decide');
-		// A newline can't smuggle in another frontmatter field.
-		assert.equal(msg.default, 'Drop it from: Nate');
-		assert.equal(msg.from, 'Ada');
-		assert.equal(msg.defaultBy, FUTURE);
-		const inbox = await adapter.listInbox('Nate');
-		assert.equal(inbox.length, 1);
-		assert.equal(inbox[0].ask, 'decide');
-		assert.equal(inbox[0].defaultBy, FUTURE);
+test('a decide is refused on send and supersede, naming assign_todo and its fields', async () => {
+	await withTeam(async (adapter, dir) => {
+		const question = { from: 'Ada', to: ['Nate'], subject: 'Drop it?', body: 'b', ask: 'decide', default: 'Drop it', defaultBy: FUTURE };
+		const names = /assign_todo\(\{ member, title, description, priority, default, defaultBy \}\)[\s\S]*urgent: true/;
+		await rejects(adapter.sendMessage(question), names);
+		const prev = await storeDecide(dir);
+		await rejects(adapter.supersedeMessage({ ...question, supersedes: [prev] }), names);
+		// The fields that went with it belong to the task too.
+		await rejects(adapter.sendMessage({ ...question, ask: 'fyi' }), /`default`, `defaultBy` belong on a task[\s\S]*assign_todo/);
+		await rejects(adapter.sendMessage({ from: 'Ada', to: ['Bo'], subject: 's', body: 'b', urgent: true }), /`urgent` belongs on a task/);
+		assert.deepEqual((await adapter.listInbox('Nate')).map((m) => m.id), [prev]);
 	});
 });
 
@@ -131,8 +127,8 @@ test('an fyi skips the human inbox but reaches agent inboxes', async () => {
 });
 
 test('replies, agent-to-agent mail and the human own mail need no ask', async () => {
-	await withTeam(async (adapter) => {
-		const { id: q } = await adapter.sendMessage(decide());
+	await withTeam(async (adapter, dir) => {
+		const q = await storeDecide(dir);
 		const { id: r1 } = await adapter.sendMessage({ from: 'Nate', to: ['Ada'], replyTo: q, body: 'Why not keep it?' });
 		await adapter.sendMessage({ from: 'Ada', to: ['Nate'], replyTo: r1, body: 'It has no users.' });
 		await adapter.sendMessage({ from: 'Ada', to: ['Bo'], subject: 'Pairing', body: 'later?' });
@@ -148,8 +144,8 @@ test('replies, agent-to-agent mail and the human own mail need no ask', async ()
 });
 
 test('a human reply anywhere down the thread resolves the decide and files it', async () => {
-	await withTeam(async (adapter) => {
-		const { id: q } = await adapter.sendMessage(decide());
+	await withTeam(async (adapter, dir) => {
+		const q = await storeDecide(dir);
 		const { id: follow } = await adapter.sendMessage({ from: 'Ada', to: ['Nate'], replyTo: q, body: 'One more detail.' });
 		const { id: answer } = await adapter.sendMessage({ from: 'Nate', to: ['Ada'], replyTo: follow, body: 'Keep it.' });
 		const msg = await adapter.readMessage(q);
@@ -167,7 +163,7 @@ test('a human reply anywhere down the thread resolves the decide and files it', 
 
 test('resolves: the sender may close an overdue decide; it is filed quietly and threads under it', async () => {
 	await withTeam(async (adapter, dir) => {
-		const q = await overdueDecide(adapter, dir);
+		const q = await storeDecide(dir, { defaultBy: isoDate(-2) });
 		const { id } = await adapter.sendMessage({ from: 'Ada', to: ['Nate'], body: 'Applied the default.', resolves: q });
 		const note = await adapter.readMessage(id);
 		assert.equal(note.replyTo, q);
@@ -186,12 +182,12 @@ test('resolves: the sender may close an overdue decide; it is filed quietly and 
 
 test('resolves is refused before defaultBy, from someone else, or on a non-decide', async () => {
 	await withTeam(async (adapter, dir) => {
-		const { id: early } = await adapter.sendMessage(decide());
+		const early = await storeDecide(dir);
 		await rejects(
 			adapter.sendMessage({ from: 'Ada', to: ['Nate'], body: 'x', resolves: early }),
 			/not due until after/,
 		);
-		const late = await overdueDecide(adapter, dir);
+		const late = await storeDecide(dir, { defaultBy: isoDate(-2) });
 		await rejects(adapter.sendMessage({ from: 'Bo', to: ['Nate'], body: 'x', resolves: late }), /only the sender/);
 		const { id: plain } = await adapter.sendMessage({ from: 'Ada', to: ['Bo'], subject: 's', body: 'b' });
 		await rejects(adapter.sendMessage({ from: 'Ada', to: ['Bo'], body: 'x', resolves: plain }), /not an ask/);
@@ -200,15 +196,11 @@ test('resolves is refused before defaultBy, from someone else, or on a non-decid
 });
 
 test('supersedeMessage enforces ask the same way and carries it', async () => {
-	await withTeam(async (adapter) => {
-		const { id: first } = await adapter.sendMessage(decide());
+	await withTeam(async (adapter, dir) => {
+		const first = await storeDecide(dir);
 		await rejects(
 			adapter.supersedeMessage({ from: 'Ada', supersedes: [first], to: ['Nate'], body: 'v2' }),
 			/human member/,
-		);
-		await rejects(
-			adapter.supersedeMessage({ from: 'Ada', supersedes: [first], to: ['Nate'], body: 'v2', ask: 'decide' }),
-			/needs `default`/,
 		);
 		const { id } = await adapter.supersedeMessage({
 			from: 'Ada',
@@ -241,15 +233,6 @@ test('legacy messages without ask still load as untagged', async () => {
 	});
 });
 
-test('defaultDeadline: a bare date runs to the end of the day, UTC', () => {
-	assert.equal(defaultDeadline('2026-11-20'), Date.parse('2026-11-20T23:59:59.999Z'));
-	assert.equal(defaultDeadline('2026-11-20T17:00:00Z'), Date.parse('2026-11-20T17:00:00Z'));
-	assert.ok(Number.isNaN(defaultDeadline('soon')));
-	assert.equal(isOverdue({ defaultBy: '2026-11-20' }, Date.parse('2026-11-20T23:00:00Z')), false);
-	assert.equal(isOverdue({ defaultBy: '2026-11-20' }, Date.parse('2026-11-21T00:00:00Z')), true);
-	assert.equal(isOverdue({}), false);
-});
-
 test('a reply that adds a human who was not on the parent counts as initiated', async () => {
 	await withTeam(async (adapter) => {
 		const { id: parent } = await adapter.sendMessage({ from: 'Ada', to: ['Bo'], subject: 'Pairing', body: 'later?' });
@@ -257,16 +240,9 @@ test('a reply that adds a human who was not on the parent counts as initiated', 
 			adapter.sendMessage({ from: 'Bo', to: ['Ada'], cc: ['Nate'], replyTo: parent, body: 'sure' }),
 			/Nate is a human member not on the message you are replying to[\s\S]*counts as starting one/,
 		);
-		// The same decide validation applies.
-		await rejects(
-			adapter.sendMessage({ from: 'Bo', to: ['Nate'], replyTo: parent, body: 'Pick one?', ask: 'decide' }),
-			/needs `default`/,
-		);
 		const { id } = await adapter.sendMessage({ from: 'Bo', to: ['Ada'], cc: ['Nate'], replyTo: parent, body: 'fyi', ask: 'fyi' });
 		assert.deepEqual(await adapter.listInbox('Nate'), []);
 		assert.equal((await adapter.readMessage(id)).ask, 'fyi');
-		await adapter.sendMessage(decide({ from: 'Bo', replyTo: parent }));
-		assert.equal((await adapter.listInbox('Nate')).length, 1);
 	});
 });
 
@@ -285,5 +261,99 @@ test('a reply to a parent that cannot be read treats every human as new', async 
 			adapter.sendMessage({ from: 'Ada', to: ['Nate'], replyTo: '2026-01-01T00-00-00.000Z-gone', subject: 's', body: 'x' }),
 			/counts as starting one/,
 		);
+	});
+});
+
+// ─── Tasks linked to a message ────────────────────────────────────────────────
+
+const titles = async (tasks, member) => (await tasks.listTodos(member)).map((t) => t.title);
+
+test("a human's reply down the thread closes the task linked to it, and only that one", async () => {
+	await withTeam(async (adapter, dir) => {
+		const tasks = new FileTasksAdapter(dir, { messaging: adapter });
+		const { id: ask } = await adapter.sendMessage({ from: 'Ada', to: ['Nate'], subject: 'Importer', body: 'Details', ask: 'fyi' });
+		await tasks.assignTodo('Ada', task({ messageId: ask }));
+		await tasks.assignTodo('Bo', task({ title: 'Bo asks about it too', messageId: ask }));
+		await tasks.assignTodo('Ada', task({ title: 'Unlinked' }));
+		await tasks.addTodo('Nate', { title: 'My own', priority: 'later' });
+
+		// A follow-up from the asker is not an answer.
+		const { id: follow } = await adapter.sendMessage({ from: 'Ada', to: ['Nate'], replyTo: ask, body: 'One more detail.' });
+		assert.equal((await tasks.listTodos('Nate')).length, 4);
+		await adapter.sendMessage({ from: 'Nate', to: ['Ada'], replyTo: follow, body: 'Keep it.' });
+		assert.deepEqual(await titles(tasks, 'Nate'), ['Bo asks about it too', 'Unlinked', 'My own']);
+	});
+});
+
+test('a reply to someone else in the thread leaves the task open', async () => {
+	await withTeam(async (adapter, dir) => {
+		const tasks = new FileTasksAdapter(dir, { messaging: adapter });
+		const { id: ask } = await adapter.sendMessage({ from: 'Ada', to: ['Nate', 'Bo'], subject: 'Importer', body: 'x', ask: 'fyi' });
+		await tasks.assignTodo('Ada', task({ messageId: ask }));
+		await adapter.sendMessage({ from: 'Nate', to: ['Bo'], replyTo: ask, body: 'What do you think?' });
+		assert.equal((await tasks.listTodos('Nate')).length, 1);
+	});
+});
+
+test('answering a stored decide, by reply or by its task, closes both', async () => {
+	await withTeam(async (adapter, dir) => {
+		const tasks = new FileTasksAdapter(dir, { messaging: adapter });
+		const byReply = await storeDecide(dir);
+		await tasks.assignTodo('Ada', task({ messageId: byReply }));
+		await adapter.sendMessage({ from: 'Nate', to: ['Ada'], replyTo: byReply, body: 'Keep it.' });
+		assert.deepEqual(await tasks.listTodos('Nate'), []);
+
+		const byTask = await storeDecide(dir);
+		const { id } = await tasks.assignTodo('Ada', task({ messageId: byTask }));
+		const { messageId } = await tasks.completeTodo('Nate', id, { answer: 'Drop it.' });
+		const closed = await adapter.readMessage(byTask);
+		assert.equal(closed.resolvedBy, messageId);
+		assert.equal(closed.resolution, 'answered');
+		assert.deepEqual(await tasks.listTodos('Nate'), []);
+		assert.deepEqual(await adapter.listInbox('Nate'), []);
+	});
+});
+
+test('closing a decide in any way takes its task off every human it was put to', async () => {
+	await withTeam(async (adapter, dir) => {
+		const tasks = new FileTasksAdapter(dir, { messaging: adapter });
+		const put = async (defaultBy) => {
+			const q = await storeDecide(dir, { defaultBy });
+			// As the migration leaves them: overdue ones become tasks too.
+			const { id } = await tasks.assignTodo('Ada', task({ messageId: q }));
+			const path = join(dir, 'members', 'Nate', 'todo.json');
+			const data = JSON.parse(await readFile(path, 'utf-8'));
+			data.items.find((i) => i.id === id).defaultBy = defaultBy;
+			await writeFile(path, JSON.stringify(data), 'utf-8');
+			return { q, id };
+		};
+		const resolved = await put(isoDate(-2));
+		await adapter.sendMessage({ from: 'Ada', to: ['Nate'], body: 'Applied.', resolves: resolved.q });
+		assert.deepEqual(await tasks.listTodos('Nate'), []);
+
+		const superseded = await put(FUTURE);
+		await adapter.supersedeMessage({ from: 'Ada', supersedes: [superseded.q], to: ['Nate'], body: 'Moot.', ask: 'fyi' });
+		assert.deepEqual(await tasks.listTodos('Nate'), []);
+
+		const overdue = await put(isoDate(-2));
+		const { messageId } = await tasks.closeAssignedTodo('Ada', { member: 'Nate', id: overdue.id, outcome: 'default-applied', note: 'Dropped it.' });
+		const closed = await adapter.readMessage(overdue.q);
+		assert.equal(closed.resolution, 'default-applied');
+		assert.equal(closed.resolvedBy, messageId);
+		assert.deepEqual(await adapter.listInbox('Nate'), []);
+
+		const withdrawn = await put(FUTURE);
+		await tasks.closeAssignedTodo('Ada', { member: 'Nate', id: withdrawn.id, outcome: 'withdrawn' });
+		assert.equal((await adapter.readMessage(withdrawn.q)).resolution, 'withdrawn');
+	});
+});
+
+test('superseding a linked message points its task at the new one', async () => {
+	await withTeam(async (adapter, dir) => {
+		const tasks = new FileTasksAdapter(dir, { messaging: adapter });
+		const { id: v1 } = await adapter.sendMessage({ from: 'Ada', to: ['Nate'], subject: 'Importer', body: 'v1', ask: 'fyi' });
+		await tasks.assignTodo('Ada', task({ messageId: v1 }));
+		const { id: v2 } = await adapter.supersedeMessage({ from: 'Ada', supersedes: [v1], to: ['Nate'], body: 'v2', ask: 'fyi' });
+		assert.equal((await tasks.listTodos('Nate'))[0].messageId, v2);
 	});
 });

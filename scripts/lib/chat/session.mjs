@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { runAgent } from '../agents/index.mjs';
 import { memberSettings, resolveBaseSettings } from '../effort.mjs';
 import { heldClaims, leftoversSince, readClaims, recordClaims, releaseClaims, snapshotDirty } from '../leftovers.mjs';
+import { aboutSummary, addAbout, resolveAbout } from './about.mjs';
 import {
 	buildChatPrompt,
 	buildDiscardCleanupPrompt,
@@ -301,6 +302,7 @@ export class ChatSessions {
 			this.sessions.set(saved.id, {
 				...saved,
 				breaks: saved.breaks ?? [],
+				about: saved.about ?? [],
 				cycleCompletions: saved.cycleCompletions ?? [],
 				lastSeenMs: Date.now(),
 				busy: false,
@@ -349,6 +351,7 @@ export class ChatSessions {
 			lastActiveAt,
 			transcript,
 			breaks,
+			about: session.about,
 			continues: session.continues ?? null,
 			logFile,
 			cycleCompletions: session.cycleCompletions,
@@ -476,7 +479,7 @@ export class ChatSessions {
 	gone(id) {
 		const record = this.ended.get(id);
 		if (!record) return { id, reason: 'unknown' };
-		const { transcript, breaks, continues, title, startedAtMs, logFile, ...rest } = record;
+		const { transcript, breaks, about, continues, title, startedAtMs, logFile, ...rest } = record;
 		return { ...rest, turns: transcript.length };
 	}
 
@@ -490,6 +493,7 @@ export class ChatSessions {
 			busy: session.busy,
 			transcript: session.transcript,
 			breaks: session.breaks,
+			about: aboutSummary(session.about),
 			continues: session.continues ?? null,
 			cycleCompletions: session.cycleCompletions,
 		};
@@ -511,17 +515,36 @@ export class ChatSessions {
 	 * out, or was lost) the `transcript` the browser still holds is used instead. A break after
 	 * a wrap-up tells both the member and this chat's own wrap-up that everything above it is
 	 * already recorded, so ending the continuation records only what is new.
+	 *
+	 * `about` names a message or a task the human wants to talk about (about.mjs), which also
+	 * decides who the chat is with, so `member` may be left out. When that member's chat is
+	 * already open it is the one returned, with the item added to it.
 	 */
-	async create({ member, human, continueFrom, transcript }) {
+	async create({ member, human, continueFrom, transcript, about }) {
 		await this.ready();
 		await this.sweepIdle();
 		if (!human) throw chatError(400, 'A chat needs a human identity — pick who you are in the dashboard first.');
+		let opened = null;
+		if (about) {
+			const { partner, item } = await resolveAbout(about, { human, teamDir: this.teamDir, adapters: this.adapters });
+			if (member && member !== partner) throw chatError(400, `That is a question for ${partner}, not ${member}.`);
+			member = partner;
+			opened = item;
+		}
 		const entry = await this._lookupMember(member);
+		// Nothing below awaits until the session is registered, so two requests can't both open one.
+		const cyclePrompts = new Set(await liveCyclePrompts(this.teamDir, member));
 		const existing = this.find(member);
+		if (existing && opened) {
+			existing.about = addAbout(existing.about, opened);
+			existing.lastSeenMs = Date.now();
+			await this._save(existing);
+			return existing;
+		}
 		if (existing) {
 			throw chatError(409, `A chat with ${member} is already open (started ${existing.startedAt}). End it first.`);
 		}
-		let seed = { transcript: [], breaks: [], continues: null };
+		let seed = { transcript: [], breaks: [], about: [], continues: null };
 		if (continueFrom) {
 			if (this.sessions.has(continueFrom)) throw chatError(409, 'That chat is still open — carry on in it.');
 			const record = this.ended.get(continueFrom);
@@ -534,6 +557,7 @@ export class ChatSessions {
 					earlier.length > 0
 						? [...(record?.breaks ?? []), { index: earlier.length, at, wrappedUp: record?.wrappedUp ?? false }]
 						: [],
+				about: record?.about ?? [],
 				continues: { id: continueFrom, messageId: record?.threadMessageId ?? null, at },
 			};
 		}
@@ -550,12 +574,14 @@ export class ChatSessions {
 			transcript: seed.transcript,
 			/** Where a continued chat resumed an earlier one (see renderTranscript). */
 			breaks: seed.breaks,
+			/** What the human opened it on (about.mjs), oldest first. */
+			about: opened ? addAbout(seed.about, opened) : seed.about,
 			continues: seed.continues,
 			busy: false,
 			abort: null,
 			logFile: null,
 			/** Cycle prompt files seen live; one disappearing is a cycle ending. */
-			cyclePrompts: new Set(await liveCyclePrompts(this.teamDir, member)),
+			cyclePrompts,
 			cycleCompletions: [],
 			/** Attached SSE writers — the running turn, when there is one. */
 			listeners: new Set(),
@@ -596,7 +622,7 @@ export class ChatSessions {
 			{ name: session.member, title: session.title },
 			this.teamDir,
 			this.adapters,
-			{ human: session.human, transcript: session.transcript, breaks: session.breaks, changedFiles },
+			{ human: session.human, transcript: session.transcript, breaks: session.breaks, about: session.about, changedFiles },
 		);
 		session.transcript.push({ role: 'human', text: said, at: new Date().toISOString() });
 		session.lastActiveAt = new Date().toISOString();
@@ -716,6 +742,7 @@ export class ChatSessions {
 			threadMessageId: session.continues?.messageId ?? null,
 			transcript: session.transcript,
 			breaks: session.breaks,
+			about: session.about,
 			continues: session.continues ?? null,
 			logFile: session.logFile,
 		};
@@ -743,11 +770,12 @@ export class ChatSessions {
 			human: session.human,
 			transcript: session.transcript,
 			breaks: session.breaks,
+			about: session.about,
 			replyTo: session.continues?.messageId ?? undefined,
 			startedAt: session.startedAt,
 			endedAt: record.endedAt,
 		});
-		const { id: messageId } = await this.adapters.messaging.sendMessage(message);
+		const { id: messageId } = await this.adapters.messaging.sendMessage(message, { isRecord: true });
 		await this.adapters.messaging.archiveMessage(session.member, messageId);
 		record.messageId = messageId;
 		record.threadMessageId = messageId;
@@ -783,6 +811,7 @@ export class ChatSessions {
 				human: session.human,
 				transcript: session.transcript,
 				breaks: session.breaks,
+				about: session.about,
 				changedFiles: [],
 			});
 			await runAgent(
