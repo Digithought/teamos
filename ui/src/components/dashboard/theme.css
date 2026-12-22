@@ -1,0 +1,32 @@
+/*
+ * Colours for dashboard panels. The chart hues are a fixed order, checked for
+ * colour-blind separation and contrast against this app's --surface in each
+ * mode; a chart takes them in order and never repeats one. Status colours mean
+ * status only, and always come with an icon and a word.
+ */
+:root {
+	--dash-1: #2a78d6;
+	--dash-2: #eb6834;
+	--dash-3: #1baf7a;
+	--dash-4: #eda100;
+	--dash-5: #e87ba4;
+	--dash-6: #008300;
+	--dash-7: #6250d6;
+	--dash-8: #e34948;
+	--dash-ok: #0ca30c;
+	--dash-watch: #fab219;
+	--dash-trouble: #d03b3b;
+	--dash-idle: #94a3b8;
+}
+@media (prefers-color-scheme: dark) {
+	:root {
+		--dash-1: #3987e5;
+		--dash-2: #d95926;
+		--dash-3: #199e70;
+		--dash-4: #c98500;
+		--dash-5: #d55181;
+		--dash-6: #008300;
+		--dash-7: #9085e9;
+		--dash-8: #e66767;
+	}
+}

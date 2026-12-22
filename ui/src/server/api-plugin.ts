@@ -3,6 +3,7 @@ import { access, mkdir, readFile, readdir, rm, stat, unlink, writeFile } from 'n
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import type { Plugin } from 'vite';
+import { type DashboardViews, dashboardRoute } from './dashboards.js';
 
 /** What a message to a human wants from them; see teamos/docs/messages.md. Absent = untagged. */
 interface AskState {
@@ -284,6 +285,7 @@ interface ApiOptions {
 	auth?: AuthConfig;
 	chat?: ChatController;
 	logs?: LogReader;
+	dashboards?: DashboardViews;
 }
 
 function json(res: ServerResponse, data: unknown, status = 200) {
@@ -321,13 +323,16 @@ function sse(res: ServerResponse): (event: unknown) => void {
  * browsers send on every cross-origin write), and not be marked cross-site
  * by Sec-Fetch-Site. Tools without a browser (curl) send neither header and
  * still work. Returns the reason to refuse, or null.
+ *
+ * A read is refused only when its Origin is "null": that is a sandboxed frame,
+ * such as a member's dashboard component, asking for the API itself.
  */
 function crossSiteRefusal(req: IncomingMessage, method: string): string | null {
-	if (method === 'GET' || method === 'HEAD') return null;
 	const header = (name: string) => {
 		const raw = req.headers[name];
 		return (Array.isArray(raw) ? raw[0] : raw)?.trim();
 	};
+	if (method === 'GET' || method === 'HEAD') return header('origin') === 'null' ? 'Cross-site request refused' : null;
 
 	const fetchSite = header('sec-fetch-site')?.toLowerCase();
 	if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
@@ -487,7 +492,7 @@ function updateFrontmatterFields(content: string, patch: ProfileFields & { body?
 }
 
 export function teamosApi(opts: ApiOptions): Plugin {
-	const { teamDir, siblingDir, messagingAdapter, messagingAdapterName, scheduleAdapter, chat, logs } = opts;
+	const { teamDir, siblingDir, messagingAdapter, messagingAdapterName, scheduleAdapter, chat, logs, dashboards } = opts;
 	const siblingPort = opts.siblingPort ?? 3004;
 	const ticketsDir = opts.ticketsDir ?? null;
 	let ticketsAvailable: boolean | null = null;
@@ -1079,6 +1084,11 @@ export function teamosApi(opts: ApiOptions): Plugin {
 				if (refusal) return json(res, { error: refusal }, 403);
 
 				try {
+					if (dashboards && path.startsWith('/api/dashboards')) {
+						const answer = await dashboardRoute(dashboards, method, path);
+						return json(res, answer.body, answer.status);
+					}
+
 					if (path === '/api/messaging/info' && method === 'GET') {
 						return json(res, { adapter: messagingAdapterName });
 					}

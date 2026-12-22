@@ -138,4 +138,11 @@ $effect(() => {
 		margin: 0 auto;
 		padding: 1.5rem;
 	}
+	/* On a phone the links scroll within the bar rather than widening the page. */
+	@media (max-width: 600px) {
+		.nav { gap: 0.75rem; padding: 0 1rem; }
+		.nav-links { min-width: 0; overflow-x: auto; scrollbar-width: none; }
+		.nav-link { white-space: nowrap; }
+		.main { padding: 1rem; }
+	}
 </style>

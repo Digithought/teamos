@@ -3,6 +3,9 @@
 <head>
 	<meta charset="UTF-8" />
 	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+	<!-- Custom dashboard panels run in frames built from srcdoc. This keeps one from
+	     loading any other page into itself, which would be a way to send data out. -->
+	<meta http-equiv="Content-Security-Policy" content="frame-src 'none'" />
 	<title>TeamOS</title>
 </head>
 <body>
