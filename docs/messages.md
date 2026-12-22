@@ -111,7 +111,7 @@ Only initiated messages are held to this, but **adding a human to an existing th
 
 ### Old decides
 
-Before tasks could be assigned, a question to a human was a message with `ask: decide`, `default` and `defaultBy`. Sending one is now refused, with a pointer to `assign_todo`. Stored ones still load, and the [migration](../README.md#updating-teamos) puts each open one on its human's list as a task linked to the message. Until one of these happens, it stays open:
+Before tasks could be assigned, a question to a human was a message with `ask: decide`, `default` and `defaultBy`. Sending one is now refused, with a pointer to `assign_todo`. Stored ones still load, and the [migration](../README.md#updating-teamos) puts each one still open in its human's inbox on their list as a task linked to the message. Until one of these happens, it stays open:
 
 1. **The human replies in its thread.** A message from a human whose `replyTo` chain reaches an open `decide` put to them (the nearest one, up to 32 hops) closes it with `resolution: answered`, and its task with it.
 2. **Its task is answered or closed.** The message closes with the same outcome.

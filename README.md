@@ -413,7 +413,7 @@ node teamos/scripts/migrate.mjs
 
 | Step | What it does |
 |---|---|
-| `001-decides-to-tasks` | Puts each open question to a human (an `ask: decide` message) on their task list, linked to the message. Overdue ones then wake the member who asked, to apply the default |
+| `001-decides-to-tasks` | Puts each open question in a human's inbox (an `ask: decide` message) on their task list, linked to the message. An archived one counts as dealt with. Overdue ones then wake the member who asked, to apply the default |
 
 To add a step, create `scripts/lib/migrations/NNN-name.mjs` with the next number; the rules it must keep are at the top of `scripts/lib/migrate.mjs`.
 

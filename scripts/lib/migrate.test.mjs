@@ -151,7 +151,7 @@ const decide = (id, extra = {}) => {
 	return `---\nid: ${id}\n${Object.entries(fields).map(([k, v]) => `${k}: ${v}`).join('\n')}\n---\n\nBody of ${id}.\n`;
 };
 
-test('001 makes a task of each open question a human still has, and nothing else', async () => {
+test('001 makes a task of each open question in a human\'s inbox, and nothing else', async () => {
 	await withDir(async (dir) => {
 		const members = [
 			{ name: 'Nate', type: 'human' },
@@ -164,7 +164,8 @@ test('001 makes a task of each open question a human still has, and nothing else
 		for (const m of members) await mkdir(join(dir, 'members', m.name), { recursive: true });
 		const store = {
 			open: {},
-			archived: { defaultBy: '2999-01-01', urgent: 'true', projectCode: 'web' },
+			archived: {},
+			full: { defaultBy: '2999-01-01', urgent: 'true', projectCode: 'web' },
 			shared: { to: '[Kim]', cc: '[Nate]' },
 			bare: { default: '', defaultBy: '' },
 			answered: { resolvedBy: 'x', resolution: 'answered' },
@@ -176,7 +177,7 @@ test('001 makes a task of each open question a human still has, and nothing else
 		};
 		for (const [id, extra] of Object.entries(store)) await writeFile(join(dir, 'messages', `${id}.md`), decide(id, extra));
 		const box = (member, name, items) => writeFile(join(dir, 'members', member, `${name}.json`), JSON.stringify({ items }));
-		await box('Nate', 'inbox', ['open', 'shared', 'bare', 'news', 'alert', 'replaced', 'gone']);
+		await box('Nate', 'inbox', ['open', 'shared', 'bare', 'full', 'news', 'alert', 'replaced', 'gone']);
 		await box('Nate', 'archives', ['archived', 'answered']);
 		await box('Kim', 'inbox', ['shared']);
 		await box('Ada', 'inbox', ['internal']);
@@ -192,15 +193,15 @@ test('001 makes a task of each open question a human still has, and nothing else
 		const after = await snapshot(dir);
 		const nate = JSON.parse(after['members/Nate/todo.json']).items;
 		assert.deepEqual(nate[0], plain.items[0], 'the plain todo is untouched');
-		assert.deepEqual(nate.slice(1).map((i) => i.messageId), ['archived', 'bare', 'open', 'shared']);
-		assert.deepEqual(nate[1], {
-			id: 'archived-task',
-			title: 'Question archived',
+		assert.deepEqual(nate.slice(1).map((i) => i.messageId), ['bare', 'full', 'open', 'shared']);
+		assert.deepEqual(nate[2], {
+			id: 'full-task',
+			title: 'Question full',
 			priority: 'pressing',
 			projectCode: 'web',
 			createdAt: '2026-11-01T00:00:00.000Z',
 			from: 'Ada',
-			messageId: 'archived',
+			messageId: 'full',
 			default: 'Do it',
 			defaultBy: '2999-01-01',
 			urgent: true,

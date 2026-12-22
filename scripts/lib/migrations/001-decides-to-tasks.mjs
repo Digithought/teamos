@@ -4,20 +4,16 @@ import { FileMessagingAdapter } from '../messaging/file.mjs';
 import { mutateTodos, readTodos, todoPath } from '../tasks/store.mjs';
 
 export const id = '001-decides-to-tasks';
-export const describe = 'put each open question to a human (ask: decide) on their task list';
+export const describe = 'put each open question in a human inbox (ask: decide) on their task list';
 
-/** Ids in a member's inbox and archives. One in neither was deleted, so they have dealt with it. */
-async function mailboxIds(teamDir, member) {
-	const ids = new Set();
-	for (const box of ['inbox', 'archives']) {
-		try {
-			const { items } = JSON.parse(await readFile(join(teamDir, 'members', member, `${box}.json`), 'utf-8'));
-			for (const entry of items ?? []) ids.add(entry?.id ?? entry);
-		} catch {
-			/* no such mailbox */
-		}
+/** Ids in a member's inbox. One they archived or deleted has been dealt with, even if nobody closed it. */
+async function inboxIds(teamDir, member) {
+	try {
+		const { items } = JSON.parse(await readFile(join(teamDir, 'members', member, 'inbox.json'), 'utf-8'));
+		return [...new Set((items ?? []).map((entry) => entry?.id ?? entry))].filter((v) => typeof v === 'string').sort();
+	} catch {
+		return []; // no such mailbox
 	}
-	return [...ids].filter((v) => typeof v === 'string').sort();
 }
 
 function toTask(msg) {
@@ -44,7 +40,7 @@ export async function run({ teamDir, dryRun, log, backup }) {
 		const existing = await readTodos(teamDir, human, { strict: true });
 		const hasTask = (items, msg) => items.some((i) => i?.messageId === msg.id && i.from === msg.from);
 		const tasks = [];
-		for (const messageId of await mailboxIds(teamDir, human)) {
+		for (const messageId of await inboxIds(teamDir, human)) {
 			const msg = await messaging.readMessage(messageId, { inlineParent: false }).catch(() => null);
 			if (msg?.ask !== 'decide' || msg.resolvedBy || msg.supersededBy) continue;
 			if (msg.from === human || system.has(msg.from)) continue;
