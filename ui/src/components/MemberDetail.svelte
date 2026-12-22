@@ -86,7 +86,7 @@ $effect(() => {
 async function reloadTodos() {
 	const member = name;
 	const { items } = await api.todos(member);
-	if (detail && member === name) detail.todos.items = items;
+	if (detail && member === name) detail.todos = { items };
 	void myTasks.refresh();
 }
 
@@ -314,6 +314,7 @@ async function deleteMember() {
 			<MemberLogs {name} />
 
 		{:else if tab === 'todos'}
+			{#if detail.todos.error}<div class="error" role="alert">{detail.todos.error}</div>{/if}
 			<TodoList owner={name} items={detail.todos.items} {members} onchanged={reloadTodos} />
 
 		{:else if tab === 'state'}
@@ -365,6 +366,14 @@ async function deleteMember() {
 {/if}
 
 <style>
+	.error {
+		font-size: 0.8rem;
+		color: var(--danger);
+		background: var(--danger-subtle);
+		border-radius: var(--radius);
+		padding: 0.5rem 0.75rem;
+		margin-bottom: 0.75rem;
+	}
 	.loading { text-align: center; padding: 3rem; color: var(--text-muted); }
 	.header {
 		display: flex;

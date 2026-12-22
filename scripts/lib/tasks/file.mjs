@@ -95,9 +95,9 @@ export class FileTasksAdapter {
 		this._push = push ?? ((msg) => notifyUrgent(teamDir, msg));
 	}
 
-	/** Load items, giving any legacy item without an id one that sticks. */
+	/** Load items, giving any legacy item without an id one that sticks. Throws when the list can't be read. */
 	async _loadNormalized(member) {
-		const items = await readTodos(this.teamDir, member);
+		const items = await readTodos(this.teamDir, member, { strict: true });
 		if (items.every((item) => typeof item.id === 'string' && item.id)) return items;
 		return mutateTodos(this.teamDir, member, (current) => {
 			current.forEach((item, idx) => {
@@ -321,6 +321,7 @@ export class FileTasksAdapter {
 		if (asker.type === 'system') fail(`${op}: ${from} is a system member and assigns nothing`, 403);
 		if (target.type === 'system') fail(`${op}: ${member} is a system member and reads nothing. Ask someone who can act.`);
 		if (from === member) fail(`${op}: that is your own list; use add_todo`);
+		if (target.type === 'ai' && target.active === false) fail(`${op}: ${member} is not active, so nobody would work on it. Ask someone who is.`);
 
 		if (!title) fail(`${op}: title is required: one line, readable on its own in a list`);
 		if (!isValidPriority(priority)) fail(`${op}: priority must be one of ${PRIORITY_ORDER.join(', ')}`);
@@ -361,14 +362,15 @@ export class FileTasksAdapter {
 
 	/**
 	 * Open items `from` has put on other members' lists: overdue first, then
-	 * the soonest default, then the oldest.
+	 * the soonest default, then the oldest. It only looks: every member's loop
+	 * runs this over everyone's list, so a broken one is skipped, not repaired.
 	 */
 	async listAssignedTodos(from) {
 		const out = [];
 		for (const member of await membersWithLists(this.teamDir)) {
 			if (member === from) continue;
-			for (const item of await this._loadNormalized(member)) {
-				if (item.from === from) out.push({ member, ...item, overdue: isOverdue(item) });
+			for (const item of await readTodos(this.teamDir, member)) {
+				if (item.from === from && item.id) out.push({ member, ...item, overdue: isOverdue(item) });
 			}
 		}
 		// Compared as plain strings: ISO dates sort in time order, and '~' after all of them.
@@ -397,7 +399,7 @@ export class FileTasksAdapter {
 			}
 			const text = typeof note === 'string' ? note.trim() : '';
 			if (outcome === 'default-applied') {
-				if (!item.default) fail(`${op}: this item has no default to apply`);
+				if (!item.defaultBy) fail(`${op}: this item has no default to apply`);
 				if (!isOverdue(item)) {
 					fail(`${op}: the default is not due until after ${item.defaultBy}. Wait for an answer until then, or close it as "withdrawn" if the question is moot.`);
 				}
@@ -405,9 +407,10 @@ export class FileTasksAdapter {
 			}
 
 			let sent = null;
-			if (text && outcome !== 'answered') {
+			// Nobody reads the mail of an owner who has left the team.
+			const owner = (await this._roster()).get(member);
+			if (text && owner && outcome !== 'answered') {
 				const verb = outcome === 'default-applied' ? 'Default applied' : 'Withdrawn';
-				const isHuman = (await this._roster()).get(member)?.type === 'human';
 				sent = await this.messaging.sendMessage({
 					from,
 					to: [member],
@@ -415,7 +418,7 @@ export class FileTasksAdapter {
 					subject: `${verb}: ${item.title}`,
 					body: `${text}\n\n---\nCloses the task "${item.title}" (${item.id}).${item.default ? ` Its default was: ${item.default}` : ''}`,
 					projectCode: item.projectCode,
-					ask: isHuman ? 'fyi' : undefined,
+					ask: owner.type === 'human' ? 'fyi' : undefined,
 				});
 			}
 			// A question from before tasks is also an open `decide` message; close both.

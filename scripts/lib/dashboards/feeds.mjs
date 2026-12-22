@@ -151,6 +151,25 @@ function killGroup(pid) {
 	}
 }
 
+/** Process groups of the scripts running now, killed with this process: its timers die with it. */
+const groups = new Set();
+const killGroups = () => groups.forEach(killGroup);
+let watchingExit = false;
+
+/** `exit` covers a normal end. A signal nobody else handles ends Node without it. */
+function killGroupsOnExit() {
+	if (watchingExit) return;
+	watchingExit = true;
+	process.on('exit', killGroups);
+	for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+		process.once(signal, () => {
+			killGroups();
+			// Only our listener kept the signal from ending the process, and `once` has removed it.
+			if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+		});
+	}
+}
+
 /**
  * Kill what left the process group (`setsid`, a daemon). Every descendant still
  * carries the run's mark in its environment, which Linux lets us read.
@@ -181,6 +200,7 @@ async function killMarked(mark) {
  * message fit to show. Nothing it started outlives it.
  */
 export async function runScript({ ext, path, cwd, env, timeoutMs = FEED_TIMEOUT_MS }) {
+	killGroupsOnExit();
 	const mark = randomUUID();
 	const redact = redactor(env);
 	const [file, args] = command(ext, path);
@@ -192,6 +212,8 @@ export async function runScript({ ext, path, cwd, env, timeoutMs = FEED_TIMEOUT_
 		detached: process.platform !== 'win32',
 		windowsHide: true,
 	});
+
+	if (child.pid) groups.add(child.pid);
 
 	const chunks = [];
 	let size = 0;
@@ -222,6 +244,7 @@ export async function runScript({ ext, path, cwd, env, timeoutMs = FEED_TIMEOUT_
 			clearTimeout(timer);
 			// A background child may still hold the pipes open; it goes too.
 			killGroup(child.pid);
+			groups.delete(child.pid);
 			await killMarked(mark);
 			const done = () => resolve({ code, signal });
 			if (child.stdout.closed && child.stderr.closed) return done();

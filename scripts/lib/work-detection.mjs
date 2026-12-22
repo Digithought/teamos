@@ -126,7 +126,8 @@ export async function cycleWorkItems(memberName, priority, teamDir, adapters = {
 		}
 	}
 	if (adapters.tasks) {
-		for (const t of await adapters.tasks.listTodos(memberName)) {
+		// An unreadable list is no reason to skip the rest; the cycle's prompt says it is broken.
+		for (const t of await adapters.tasks.listTodos(memberName).catch(() => [])) {
 			if (t.status !== 'blocked' && within(t.priority)) items.push({ source: `todo "${t.title}"`, effort: t.effort });
 		}
 		// `effort` on these is the other member's setting, not this one's.

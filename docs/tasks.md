@@ -89,7 +89,7 @@ Same shape as message ids. Lexically sortable by creation time; four random base
 
 ### Concurrent writers
 
-A list is one JSON file rewritten whole, and several processes change it: the member's cycle, a chat with the same member, the dashboard, another member assigning a task, the CLI. So every change holds a lock file, `team/.logs/locks/todo-<name>.lock`, from the read to the write, and replaces the list with a rename (`scripts/lib/tasks/store.mjs`). A lock left by a dead process is taken over after 10 seconds. A list that doesn't parse shows as empty, but no change will write over it: fix it by hand.
+A list is one JSON file rewritten whole, and several processes change it: the member's cycle, a chat with the same member, the dashboard, another member assigning a task, the CLI. So every change holds a lock file, `team/.logs/locks/todo-<name>.lock`, from the read to the write, and replaces the list with a rename (`scripts/lib/tasks/store.mjs`). A lock left by a dead process is taken over after 10 seconds. A list that doesn't parse is reported as unreadable to its owner, in the prompt and on the dashboard, and no change will write over it: fix it by hand. Entries in it that aren't items are ignored and kept.
 
 ## Assigned tasks
 
@@ -104,7 +104,7 @@ A question sent as a message gets lost among the others. Assigned, it stays on t
 
 **A human's reply counts too.** When a task has a `messageId`, a human who simply replies in that thread to the asker has answered: every task of that asker's on their list for that message is closed. Answering through the task closes only that one. Filing a chat transcript never closes anything.
 
-Only the owner may answer. The clerk may tidy other members' lists but can't answer for them, and no agent can answer as a human. The owner may change an assigned item's priority, status, notes, project or effort, not its title or description, and may not drop it without an answer. System members (`type: "system"`) neither assign nor receive tasks.
+Only the owner may answer. The clerk may tidy other members' lists but can't answer for them, and no agent can answer as a human. The owner may change an assigned item's priority, status, notes, project or effort, not its title or description, and may not drop it without an answer. System members (`type: "system"`) neither assign nor receive tasks, and an AI member that isn't active can't be given one.
 
 ### Urgent tasks: a phone push
 
@@ -212,7 +212,7 @@ close_assigned_todo({
 }) → void
 ```
 
-Closes an item the caller assigned. `default-applied` is refused before `defaultBy`. A note on `default-applied` or `withdrawn` is sent to the owner (to a human, as an FYI); `answered` sends nothing, since they settled it themselves. If the item was made from an old `ask: decide` message, that closes too.
+Closes an item the caller assigned. `default-applied` is refused before `defaultBy`; after it, it works even if the item names no default. If the owner has left the roster, the item closes and nothing is sent. A note on `default-applied` or `withdrawn` is sent to the owner (to a human, as an FYI); `answered` sends nothing, since they settled it themselves. If the item was made from an old `ask: decide` message, that closes too.
 
 When no `TEAMOS_MEMBER_NAME` is set (an interactive session), `assign_todo` and `close_assigned_todo` take `as`, the member you are acting for, since `member` there names the other one.
 

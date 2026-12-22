@@ -535,6 +535,9 @@ export class ChatSessions {
 		// Nothing below awaits until the session is registered, so two requests can't both open one.
 		const cyclePrompts = new Set(await liveCyclePrompts(this.teamDir, member));
 		const existing = this.find(member);
+		if (existing && opened && existing.human !== human) {
+			throw chatError(409, `${existing.human} has a chat open with ${member}. Yours can start when that one ends.`);
+		}
 		if (existing && opened) {
 			existing.about = addAbout(existing.about, opened);
 			existing.lastSeenMs = Date.now();

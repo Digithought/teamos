@@ -65,3 +65,21 @@ test('a slow holder keeps its lock past the stale age; a waiter gives up with an
 		await withLock(path, () => {});
 	});
 });
+
+test('a takeover that died half way is waited out, not spun on', async () => {
+	await withDir(async (path) => {
+		await withLock(path, () => {});
+		await writeFile(path, 'dead', 'utf-8');
+		const old = new Date(Date.now() - 60_000);
+		await utimes(path, old, old);
+		await writeFile(`${path}.break`, 'dead', 'utf-8');
+		const cpu = process.cpuUsage();
+		await withLock(path, () => {}, { staleMs: 600 });
+		const { user, system } = process.cpuUsage(cpu);
+		assert.ok(user + system < 300_000, `used ${user + system}µs of CPU`);
+		await writeFile(path, 'dead', 'utf-8');
+		await utimes(path, old, old);
+		await writeFile(`${path}.break`, 'dead', 'utf-8');
+		await assert.rejects(withLock(path, () => {}, { staleMs: 5000, timeoutMs: 100 }), /Timed out/);
+	});
+});

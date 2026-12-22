@@ -142,7 +142,7 @@ interface TasksAdapter {
 	addTodo(member: string, input: object): Promise<{ id: string }>;
 	updateTodo(member: string, id: string, patch: object): Promise<void>;
 	removeTodo(member: string, id: string): Promise<void>;
-	completeTodo(member: string, id: string, options?: { answer?: string }): Promise<{ messageId?: string }>;
+	completeTodo(member: string, id: string, options?: { answer?: string; by?: string }): Promise<{ messageId?: string }>;
 	assignTodo(from: string, input: object): Promise<{ id: string }>;
 	closeAssignedTodo(
 		from: string,
@@ -567,13 +567,14 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		return Promise.all(
 			manifest.members.map(async (m: Record<string, unknown>) => {
 				const inboxSummaries = await messagingAdapter.listInbox(m.name as string).catch(() => []);
-				const items = await tasksAdapter.listTodos(m.name as string).catch(() => []);
+				const items = await tasksAdapter.listTodos(m.name as string).catch(() => null);
 				const events = await scheduleAdapter.listEvents(m.name as string).catch(() => []);
 				return {
 					...m,
 					inboxCount: inboxSummaries.length,
-					todoCount: items.length,
-					blockedCount: items.filter((t) => t.status === 'blocked').length,
+					/** Null when the list can't be read. */
+					todoCount: items?.length ?? null,
+					blockedCount: items?.filter((t) => t.status === 'blocked').length ?? 0,
 					eventCount: events.length,
 				};
 			}),
@@ -584,7 +585,11 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		const dir = join(teamDir, 'members', name);
 		const profileRaw = await readText(join(dir, 'profile.md'));
 		const state = await readText(join(dir, 'state.md'));
-		const todos = { items: await listTodos(name) };
+		// One broken file shouldn't cost the rest of the page, but it mustn't look like an empty list.
+		const todos = await listTodos(name).then(
+			(items) => ({ items }),
+			(err) => ({ items: [], error: err.message }),
+		);
 		const events = await scheduleAdapter.listEvents(name).catch(() => []);
 		return {
 			name,
@@ -819,7 +824,7 @@ export function teamosApi(opts: ApiOptions): Plugin {
 	/** A member's items, with whether the default of each has come due. */
 	async function listTodos(name: string) {
 		const now = Date.now();
-		const items = await tasksAdapter.listTodos(name).catch(() => [] as TodoItem[]);
+		const items = await tasksAdapter.listTodos(name);
 		return items.map((item) => ({ ...item, overdue: now > defaultDeadline(item.defaultBy) }));
 	}
 
@@ -877,7 +882,7 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		);
 		const now = Date.now();
 		const since = now - FYI_DAYS * 86_400_000;
-		const tasked = new Set((await listTodos(member)).map((t) => t.messageId).filter(Boolean));
+		const tasked = new Set((await listTodos(member).catch(() => [])).map((t) => t.messageId).filter(Boolean));
 		const needs: object[] = [];
 		const fyi: object[] = [];
 		for (const m of (await readCachedMessages([...ids])).values()) {
@@ -1505,8 +1510,9 @@ export function teamosApi(opts: ApiOptions): Plugin {
 							return json(res, { ok: true });
 						}
 						if (action === 'complete' && method === 'POST') {
-							const { answer } = JSON.parse((await readBody(req)) || '{}');
-							return json(res, await tasksAdapter.completeTodo(name, id, { answer }));
+							const { answer, by } = JSON.parse((await readBody(req)) || '{}');
+							// The adapter refuses an answer given for someone else.
+							return json(res, await tasksAdapter.completeTodo(name, id, { answer, by: (await actingAs(req, by)) ?? name }));
 						}
 						// The asker takes back what they assigned; the adapter checks it was them.
 						if (action === 'close' && method === 'POST') {

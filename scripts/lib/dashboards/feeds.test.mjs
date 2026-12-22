@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -146,6 +147,26 @@ test('a script that forks without end is stopped', { skip: process.platform !== 
 	const { run } = runnerFor(team, { timeoutMs: 1500 });
 	assert.match((await run('bomb')).error, /was stopped/);
 	assert.deepEqual(await survivors('7303'), []);
+});
+
+test('a running script ends with the dashboard, however that is stopped', { skip: process.platform !== 'linux' }, async (t) => {
+	const team = await makeTeam(t);
+	await team.dash('feeds/long.sh', 'sleep 7304 &\nsleep 7304');
+	const code = `
+		const { runScript } = await import(${JSON.stringify(new URL('./feeds.mjs', import.meta.url).href)});
+		if (process.argv[2]) process.on('SIGTERM', () => setTimeout(() => process.exit(), 50));
+		runScript({ ext: '.sh', path: process.argv[1], cwd: '/', env: process.env }).catch(() => {});`;
+	const script = join(team.teamDir, 'members/Ada/dashboard/feeds/long.sh');
+	// The last has a handler of its own, as Vite does, and must get to finish.
+	for (const [signal, own] of [['SIGTERM'], ['SIGHUP'], ['SIGINT'], ['SIGTERM', 'own']]) {
+		const host = spawn(process.execPath, ['--input-type=module', '-e', code, script, ...(own ? [own] : [])], { stdio: 'ignore' });
+		const ended = new Promise((resolve) => host.on('exit', (code, sig) => resolve(sig ?? code)));
+		for (let i = 0; i < 100 && (await processesWith('7304')).length < 2; i++) await sleep(50);
+		assert.equal((await processesWith('7304')).length, 2);
+		host.kill(signal);
+		assert.equal(await ended, own ? 0 : signal);
+		assert.deepEqual(await survivors('7304'), []);
+	}
 });
 
 test('a script that floods stdout or stderr is contained', async (t) => {

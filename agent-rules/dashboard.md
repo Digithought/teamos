@@ -25,7 +25,7 @@ The panel types, their props, feeds and components are in `teamos/docs/dashboard
 
 - **Update it in the cycle that changes the picture.** One panel, one `set_panel` call. You don't need to read the others.
 - **Never spend a cycle only on it**, apart from the task that asks you to build it.
-- **Don't send messages for routine status.** The page is where that goes. If you need a decision, ask in a message as usual; a panel is not a question.
+- **Don't send messages for routine status.** The page is where that goes. If you need a decision, put it on their list with `assign_todo`; a panel is not a question.
 - **Remove what is finished.** Mark a project `done`, and take it off once the human has had time to see it.
 - **Statuses are honest.** `ok`: nothing needed. `watch`: could go wrong, or you can't tell. `trouble`: is wrong now. If everything is always `ok`, the page is no use.
 - A panel you wrote by hand is marked out of date after 7 days without a change. If it is still true, save it again when you next touch that work; if nobody needs it, remove it.

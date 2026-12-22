@@ -253,7 +253,7 @@ A component is code a member wrote, drawn on a page that can act as the human. I
 - Its document carries a policy of `default-src 'none'`, with inline script and style and `data:` images only. The dashboard's own page has `frame-src 'none'`, so the frame can't navigate itself to an address with data in it.
 - The API refuses reads and writes whose `Origin` is `null`, which is what the frame sends.
 - The page believes only a height and a line of error text from it, and shows the text as text.
-- Component source is served only inside JSON, so no address on the dashboard's origin opens it as a page.
+- Component source is served only inside JSON, so no address on the dashboard's origin opens it as a page. Vite would serve any file in the repository under `/@fs/`, so `server.fs.allow` in `ui/vite.config.ts` limits it to `ui/`. Don't widen it.
 
 What is left:
 

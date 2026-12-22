@@ -40,7 +40,12 @@ const isMe = $derived(identity.name === member.name);
 				{member.inboxCount}
 			</span>
 		{/if}
-		{#if member.todoCount > 0}
+		{#if member.todoCount === null}
+			<span class="stat blocked">
+				<span class="stat-icon">&#9888;</span>
+				todos unreadable
+			</span>
+		{:else if member.todoCount > 0}
 			<span class="stat">
 				<span class="stat-icon">&#9745;</span>
 				{member.todoCount}

@@ -128,7 +128,12 @@ export function formatTodoForPrompt(item, { forOwner = true } = {}) {
 
 export async function buildTodoSection(member, tasksAdapter) {
 	if (!tasksAdapter) return '_(tasks adapter unavailable)_';
-	const items = await tasksAdapter.listTodos(member).catch(() => []);
+	let items;
+	try {
+		items = await tasksAdapter.listTodos(member);
+	} catch (err) {
+		return `_Your todo list could not be read, so there may be work here that isn't shown: ${err.message}_`;
+	}
 	if (items.length === 0) return '_No open todos._';
 	return items.map(formatTodoForPrompt).join('\n');
 }
@@ -139,7 +144,7 @@ function formatWaitingForPrompt(item) {
 	if (item.default) parts.push(`    default${item.overdue ? '' : ` after ${item.defaultBy}`}: ${item.default}`);
 	if (item.overdue) {
 		parts.push(
-			`    ${item.defaultBy} passed with no answer. Do the default now, then \`close_assigned_todo({ member: "${item.member}", id: "${item.id}", outcome: "default-applied", note: "<what you did>" })\`.`,
+			`    ${item.defaultBy} passed with no answer. ${item.default ? 'Do the default now' : 'It names no default, so decide it yourself'}, then \`close_assigned_todo({ member: "${item.member}", id: "${item.id}", outcome: "default-applied", note: "<what you did>" })\`.`,
 		);
 	}
 	return parts.join('\n');

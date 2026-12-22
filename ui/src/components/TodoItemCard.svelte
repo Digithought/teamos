@@ -74,7 +74,7 @@ function complete(body?: string) {
 	return run(() =>
 		question
 			? api.sendMessage({ from: owner, to: [item.from ?? ''], replyTo: item.id, body: body ?? '' })
-			: api.completeTodo(owner, item.id, body),
+			: api.completeTodo(owner, item.id, identity.name ?? undefined, body),
 	);
 }
 

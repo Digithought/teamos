@@ -71,10 +71,7 @@ export async function withLock(path, fn, { staleMs = LOCK_STALE_MS, timeoutMs = 
 	await mkdir(dirname(path), { recursive: true });
 	const deadline = Date.now() + timeoutMs;
 	while (!(await tryCreate(path, token))) {
-		if (await isStale(path, staleMs)) {
-			await breakStale(path, token, staleMs);
-			continue;
-		}
+		if (await isStale(path, staleMs)) await breakStale(path, token, staleMs);
 		if (Date.now() > deadline) throw new Error(`Timed out waiting for the lock ${path}`);
 		await sleep(5 + Math.random() * 20);
 	}

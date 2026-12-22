@@ -226,10 +226,10 @@ export const api = {
 	removeTodo: (name: string, id: string) =>
 		del(`/api/members/${encodeURIComponent(name)}/todos/${encodeURIComponent(id)}`),
 	/** Done. An item someone assigned needs the answer, which goes to them. */
-	completeTodo: (name: string, id: string, answer?: string) =>
+	completeTodo: (name: string, id: string, by?: string, answer?: string) =>
 		post<{ messageId?: string }>(
 			`/api/members/${encodeURIComponent(name)}/todos/${encodeURIComponent(id)}/complete`,
-			{ answer },
+			{ by, answer },
 		),
 	/** Take back a task `from` put on this member's list. */
 	withdrawTodo: (name: string, id: string, from: string, note?: string) =>

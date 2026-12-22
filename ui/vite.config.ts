@@ -60,6 +60,9 @@ export default defineConfig(async () => {
 		server: {
 			port: 3003,
 			allowedHosts: ['digithought-srv.tail2d39e6.ts.net'],
+			// Vite serves any file under these at /@fs/, HTML as a page of this origin. Its default is
+			// the whole project, team/ included, where members write HTML that must never run here.
+			fs: { allow: [here] },
 		},
 	};
 });

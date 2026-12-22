@@ -7,7 +7,8 @@ export interface MemberSummary {
 	notes?: string;
 	email?: string;
 	inboxCount: number;
-	todoCount: number;
+	/** Null when the list can't be read. */
+	todoCount: number | null;
 	blockedCount: number;
 	eventCount: number;
 }
@@ -292,7 +293,8 @@ export interface MemberDetail {
 	name: string;
 	profile: { meta: Record<string, unknown>; body: string };
 	state: string;
-	todos: { items: TodoItem[] };
+	/** `error`: the list can't be read, so `items` is not the whole story. */
+	todos: { items: TodoItem[]; error?: string };
 	schedule: { events: ScheduleEvent[] };
 }
 

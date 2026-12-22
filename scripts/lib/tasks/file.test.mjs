@@ -15,6 +15,7 @@ const MEMBERS = [
 	{ name: 'Monitor', type: 'system' },
 	{ name: 'Ada', type: 'ai' },
 	{ name: 'Bo', type: 'ai' },
+	{ name: 'Old', type: 'ai', active: false },
 ];
 
 async function withTeam(fn) {
@@ -275,9 +276,51 @@ test('a list that is not valid JSON is never written over', async () => {
 		const path = join(dir, 'members', 'Ada', 'todo.json');
 		await mkdir(join(dir, 'members', 'Ada'), { recursive: true });
 		await writeFile(path, '{ "items": [ oops', 'utf-8');
-		assert.deepEqual(await tasks.listTodos('Ada'), []);
+		await assert.rejects(tasks.listTodos('Ada'), /not a valid todo list/, 'its owner must not be told it is empty');
 		await assert.rejects(tasks.addTodo('Ada', { title: 'x', priority: 'later' }), /not a valid todo list/);
 		assert.equal(await readFile(path, 'utf-8'), '{ "items": [ oops');
+	});
+});
+
+test("a broken list or item costs nobody else their view, and what isn't an item is kept", async () => {
+	await withTeam(async ({ dir, tasks }) => {
+		const { id } = await tasks.assignTodo('Ada', question());
+		const path = join(dir, 'members', 'Nate', 'todo.json');
+		const { items } = JSON.parse(await readFile(path, 'utf-8'));
+		await writeFile(path, JSON.stringify({ items: [null, 'call Pat', ...items, { title: 'No id' }] }), 'utf-8');
+		await mkdir(join(dir, 'members', 'Bo'), { recursive: true });
+		await writeFile(join(dir, 'members', 'Bo', 'todo.json'), 'oops', 'utf-8');
+		const before = await readFile(path, 'utf-8');
+
+		assert.deepEqual(ids(await tasks.listAssignedTodos('Ada')), [id]);
+		assert.equal(await readFile(path, 'utf-8'), before, 'looking at a list does not rewrite it');
+		assert.equal(await tasks.hasActionableTodos('Nate', 'later'), true);
+		assert.equal((await tasks.listTodos('Nate')).length, 2);
+		await tasks.completeTodo('Nate', id, { answer: 'Yes' });
+		assert.deepEqual(JSON.parse(await readFile(path, 'utf-8')).items.filter((i) => !i?.id), [null, 'call Pat']);
+	});
+});
+
+test('an overdue task can be closed when its owner has left, or it names no default', async () => {
+	await withTeam(async ({ dir, tasks, messaging }) => {
+		const due = async (extra) => {
+			const { id } = await tasks.assignTodo('Ada', question());
+			await editRaw(dir, 'Nate', id, { defaultBy: isoDate(-2), ...extra });
+			return { member: 'Nate', id, outcome: 'default-applied', note: 'Dropped it.' };
+		};
+		const { messageId } = await tasks.closeAssignedTodo('Ada', await due({ default: undefined }));
+		assert.ok(messageId);
+		const left = await due();
+		await writeFile(join(dir, 'members.json'), JSON.stringify({ members: MEMBERS.filter((m) => m.name !== 'Nate') }));
+		assert.deepEqual(await tasks.closeAssignedTodo('Ada', left), {});
+		assert.deepEqual(await tasks.listAssignedTodos('Ada'), []);
+		assert.equal((await messaging.listArchives('Nate')).length, 1);
+	});
+});
+
+test('nothing is assigned to a member who is not active', async () => {
+	await withTeam(async ({ tasks }) => {
+		await rejects(tasks.assignTodo('Ada', { member: 'Old', title: 'x', priority: 'today', description: 'x' }), /Old is not active/);
 	});
 });
 

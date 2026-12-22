@@ -180,3 +180,12 @@ test('an open chat takes the item on, once, and keeps it over a restart and a co
 		assert.equal((await tasks.listTodos('Nate')).length, 2);
 	});
 });
+
+test("another human's open chat is not joined", async () => {
+	await withChat(async ({ chat, tasks }) => {
+		const open = await chat.create({ member: 'Ada', human: 'Pat' });
+		const { id } = await ask(tasks);
+		await assert.rejects(chat.create({ human: 'Nate', about: { member: 'Nate', todoId: id } }), (err) => err.status === 409 && /Pat has a chat open with Ada/.test(err.message));
+		assert.deepEqual(open.about, []);
+	});
+});

@@ -25,8 +25,18 @@ export function lockPath(teamDir, name) {
 	return join(teamDir, '.logs', 'locks', `${name}.lock`);
 }
 
-/** A list we can't parse reads as empty to a viewer, but must never be written over. */
-export async function readTodos(teamDir, member, { strict = false } = {}) {
+const isItem = (item) => typeof item === 'object' && item !== null && !Array.isArray(item);
+
+/**
+ * A member's items. Anything in the list that isn't an object is left out. A
+ * list we can't parse reads as empty, or throws when `strict`: whoever shows it
+ * to its owner or writes it back must know the difference.
+ */
+export async function readTodos(teamDir, member, options) {
+	return (await readRaw(teamDir, member, options)).filter(isItem);
+}
+
+async function readRaw(teamDir, member, { strict = false } = {}) {
 	const path = todoPath(teamDir, member);
 	let raw;
 	try {
@@ -71,10 +81,12 @@ async function writeTodos(teamDir, member, items) {
 export async function mutateTodos(teamDir, member, change) {
 	await mkdir(dirname(todoPath(teamDir, member)), { recursive: true });
 	return withLock(lockPath(teamDir, `todo-${member}`), async () => {
-		const items = await readTodos(teamDir, member, { strict: true });
+		const raw = await readRaw(teamDir, member, { strict: true });
+		const items = raw.filter(isItem);
 		const before = JSON.stringify(items);
 		const result = change(items);
-		if (JSON.stringify(items) !== before) await writeTodos(teamDir, member, items);
+		// What isn't an item goes back as it was: a hand edit went wrong, and it may matter to someone.
+		if (JSON.stringify(items) !== before) await writeTodos(teamDir, member, [...items, ...raw.filter((i) => !isItem(i))]);
 		return result;
 	});
 }

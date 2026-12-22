@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { loadConfigFromFile } from 'vite';
 import { serveTeam } from './fixture.mjs';
 
 test('the dashboards API over a real server', async (t) => {
@@ -40,6 +42,15 @@ test('the dashboards API over a real server', async (t) => {
 		assert.equal(component.status, 200);
 		assert.match(component.type, /^application\/json/);
 		assert.match(JSON.parse(component.text).html, /<script>/);
+	});
+
+	await t.test('shows a list it cannot read as an error, not as empty', async () => {
+		await team.write('members/Ada/todo.json', 'oops');
+		const ada = JSON.parse((await call('/api/members')).text).find((m) => m.name === 'Ada');
+		assert.equal(ada.todoCount, null);
+		assert.match(JSON.parse((await call('/api/members/Ada')).text).todos.error, /not a valid todo list/);
+		assert.equal((await call('/api/members/Ada/todos')).status, 500);
+		await team.write('members/Ada/todo.json', '{"items":[]}');
 	});
 
 	await t.test('refuses names that lead elsewhere', async () => {
@@ -91,4 +102,14 @@ test('the dashboards API over a real server', async (t) => {
 		assert.ok(!['*', 'null'].includes(preflight.cors));
 		assert.deepEqual(await team.contents(), before);
 	});
+});
+
+// Vite's default is the whole workspace, so in a project that is one, /@fs/…/team/…/box.html
+// would open a member's component as a page of this origin. This checkout may be in no workspace,
+// where the default happens to be right, so the test reads what the file itself says.
+test('Vite serves files from ui/ alone', async () => {
+	const ui = fileURLToPath(new URL('../..', import.meta.url));
+	const { config } = await loadConfigFromFile({ command: 'serve', mode: 'development' }, join(ui, 'vite.config.ts'));
+	assert.deepEqual(config.server.fs?.allow?.map((dir) => join(dir, '/')), [join(ui, '/')]);
+	assert.notEqual(config.server.fs.strict, false);
 });
