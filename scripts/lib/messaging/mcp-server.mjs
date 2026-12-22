@@ -31,6 +31,8 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { loadConfig } from '../config.mjs';
+import { PANEL_TYPES } from '../dashboards/schema.mjs';
+import * as dashboards from '../dashboards/store.mjs';
 import { EFFORT_LEVELS } from '../effort.mjs';
 import { FileScheduleAdapter } from '../schedule/file.mjs';
 import { FileTasksAdapter } from '../tasks/file.mjs';
@@ -67,6 +69,8 @@ const CROSS_MEMBER_AGENTS = new Set(['clerk']);
 // agent may use these as anyone but itself.
 const MAILBOX_TOOLS = new Set(['send_message', 'supersede_message', 'archive_message', 'unarchive_message']);
 const SENDING_TOOLS = new Set(['send_message', 'supersede_message']);
+// A dashboard is how a member reports to the human, so only it writes one.
+const DASHBOARD_WRITES = new Set(['set_dashboard', 'set_panel', 'remove_panel']);
 
 /**
  * Members no agent may send as, lowercased, by type: human members (plus
@@ -93,7 +97,7 @@ async function hostOnlyMembers() {
  * runs inside an agent process, so:
  * - When the runner (cycle or dashboard chat) set TEAMOS_MEMBER_NAME, a
  *   `member` naming someone else is refused — except that the clerk may work
- *   on other members' lists (not their mailboxes).
+ *   on other members' lists (not their mailboxes or dashboards).
  * - Nobody sends as a human member (Nate) or a system member (Monitor)
  *   through it, set identity or not; humans write from the dashboard or by
  *   hand, and only the host writes as a system member.
@@ -103,7 +107,7 @@ async function hostOnlyMembers() {
 async function checkIdentity(tool, args) {
 	const claimed = args && args.member;
 	if (envMemberName && claimed && claimed !== envMemberName) {
-		if (!CROSS_MEMBER_AGENTS.has(envMemberName) || MAILBOX_TOOLS.has(tool)) {
+		if (!CROSS_MEMBER_AGENTS.has(envMemberName) || MAILBOX_TOOLS.has(tool) || DASHBOARD_WRITES.has(tool)) {
 			throw {
 				code: -32602,
 				message: `You are ${envMemberName}; \`member: ${JSON.stringify(claimed)}\` is refused. Omit \`member\` to act as yourself.`,
@@ -662,6 +666,58 @@ const BASE_TOOLS = [
 			required: ['id'],
 		},
 	},
+	// ─── Dashboard ───
+	{
+		name: 'get_dashboard',
+		description:
+			'Your dashboard as written: headline, status, layout, every panel, the feeds and components you have, and `problems` (anything that would show as an error). Runs no feeds.',
+		inputSchema: { type: 'object', properties: {} },
+	},
+	{
+		name: 'set_dashboard',
+		description: 'Change the headline, status or layout of your dashboard. What you leave out stays as it is; null clears it.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				headline: { description: 'One line: how things stand. Text, or a binding to a feed.' },
+				status: {
+					description:
+						'"ok", "watch" or "trouble"; or { "$worst": ["feed", …] } to follow the worst `status` among those feeds.',
+				},
+				layout: {
+					type: ['array', 'null'],
+					description: 'Sections in order: [{ "title"?, "columns"?: 1-4, "panels": ["panel-id", …] }]. Replaces the whole layout.',
+				},
+			},
+		},
+	},
+	{
+		name: 'set_panel',
+		description:
+			'Add a panel to your dashboard, or replace the one with this id. Everything beside `id` is the panel itself, with the props of its `type`: see teamos/docs/dashboards.md. A new id joins the last section. Checked before it is saved; a refusal says what to fix.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				id: { type: 'string', description: 'Lowercase letters, digits and "-", e.g. "editor-launch"' },
+				type: {
+					type: 'string',
+					description: `One of ${Object.keys(PANEL_TYPES).join(', ')}, or "custom:<component>"`,
+				},
+				title: { description: 'Shown above the panel' },
+			},
+			required: ['id', 'type'],
+			additionalProperties: true,
+		},
+	},
+	{
+		name: 'remove_panel',
+		description: 'Remove a panel from your dashboard, and its place in the layout.',
+		inputSchema: {
+			type: 'object',
+			properties: { id: { type: 'string', description: 'The panel id to remove' } },
+			required: ['id'],
+		},
+	},
 ];
 
 // Inject the optional `member` field into every tool's input schema. Kept out
@@ -868,6 +924,24 @@ async function handleToolCall(name, args) {
 			const { id } = args;
 			await watches.removeWatch(resolveMember(args), id);
 			return textResult(`Removed ${id}`);
+		}
+
+		case 'get_dashboard':
+			return textResult(await dashboards.getDashboard(teamDir, resolveMember(args)));
+		case 'set_dashboard': {
+			const { missing } = await dashboards.setDashboard(teamDir, resolveMember(args), args);
+			return textResult(
+				missing.length > 0 ? `Saved. The layout names panels that don't exist yet: ${missing.join(', ')}` : 'Saved',
+			);
+		}
+		case 'set_panel': {
+			const { member: _member, ...panel } = args;
+			const { added } = await dashboards.setPanel(teamDir, resolveMember(args), panel);
+			return textResult(`${added ? 'Added' : 'Replaced'} panel ${panel.id}`);
+		}
+		case 'remove_panel': {
+			await dashboards.removePanel(teamDir, resolveMember(args), args);
+			return textResult(`Removed panel ${args.id}`);
 		}
 
 		default:

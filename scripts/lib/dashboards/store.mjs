@@ -128,8 +128,21 @@ async function currentDashboard(root) {
 	return main.value !== null && typeof main.value === 'object' && !Array.isArray(main.value) ? main.value : {};
 }
 
+/**
+ * Changes run one at a time: an agent often sends several tool calls at once,
+ * and each reads dashboard.json before writing it.
+ */
+let changes = Promise.resolve();
+const inTurn =
+	(change) =>
+	(...args) => {
+		const result = changes.then(() => change(...args));
+		changes = result.catch(() => {});
+		return result;
+	};
+
 /** Change the headline, status or layout. What isn't given stays; null clears. */
-export async function setDashboard(teamDir, member, { headline, status, layout }) {
+export const setDashboard = inTurn(async (teamDir, member, { headline, status, layout }) => {
 	const root = await memberRoot(teamDir, member);
 	const next = { ...(await currentDashboard(root)) };
 	for (const [key, value] of Object.entries({ headline, status, layout })) {
@@ -144,10 +157,10 @@ export async function setDashboard(teamDir, member, { headline, status, layout }
 		if (!(await readJson(root, panelPath(id)))) missing.push(id);
 	}
 	return { missing };
-}
+});
 
 /** Add a panel, or replace the one with this id. A new one joins the last section. */
-export async function setPanel(teamDir, member, { id, ...panel }) {
+export const setPanel = inTurn(async (teamDir, member, { id, ...panel }) => {
 	requireName(id, 'Panel id');
 	const errors = validatePanel(panel);
 	if (errors.length > 0) throw dashError(400, `Panel "${id}" not saved: ${errors.join('; ')}`);
@@ -169,10 +182,10 @@ export async function setPanel(teamDir, member, { id, ...panel }) {
 		await writeInside(root, MAIN, toJson({ ...main, layout: next }));
 	}
 	return { added };
-}
+});
 
 /** Remove a panel and its place in the layout. An emptied section stays, with its title. */
-export async function removePanel(teamDir, member, { id }) {
+export const removePanel = inTurn(async (teamDir, member, { id }) => {
 	requireName(id, 'Panel id');
 	const root = await memberRoot(teamDir, member);
 	const main = await currentDashboard(root);
@@ -184,4 +197,4 @@ export async function removePanel(teamDir, member, { id }) {
 	}
 	const removed = await removeInside(root, panelPath(id));
 	if (!removed && !placed) throw dashError(404, `There is no panel "${id}"`);
-}
+});
