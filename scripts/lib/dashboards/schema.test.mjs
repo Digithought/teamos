@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import {
 	boundFeeds,
@@ -6,6 +7,7 @@ import {
 	isWebUrl,
 	lookup,
 	mergeFeed,
+	PANEL_TYPES,
 	resolveBindings,
 	resolveStatus,
 	validateDashboard,
@@ -130,4 +132,14 @@ test('dashboard.json checks', () => {
 	says({ layout: [{ panels: ['../../profile'] }] }, /not a valid panel id/);
 	says({ layout: [{ panels: ['a'] }, { panels: ['a'] }] }, /second time/);
 	says({ layout: [{}] }, /panels is required/);
+});
+
+test('every example in docs/dashboards.md is one the tools would accept', async () => {
+	const doc = await readFile(new URL('../../../docs/dashboards.md', import.meta.url), 'utf8');
+	const examples = [...doc.matchAll(/^```json\n([\s\S]*?)^```$/gm)].map((m) => JSON.parse(m[1]));
+	for (const example of examples) {
+		assert.deepEqual(example.type ? validatePanel(example) : validateDashboard(example), [], JSON.stringify(example));
+	}
+	const shown = new Set(examples.map((e) => e.type));
+	assert.deepEqual(Object.keys(PANEL_TYPES).filter((type) => !shown.has(type)), [], 'each type has an example');
 });
