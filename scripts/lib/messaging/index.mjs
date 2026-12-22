@@ -15,7 +15,7 @@
  * @property {string} [defaultBy] — decide: ISO date after which the default goes ahead
  * @property {string} [resolves] — id of the decide this message closes (default applied)
  * @property {string} [resolvedBy] — decide: id of the message that closed it (written by the adapter)
- * @property {'answered'|'default-applied'} [resolution] — decide: how it closed
+ * @property {'answered'|'default-applied'|'withdrawn'} [resolution] — decide: how it closed
  */
 
 /**

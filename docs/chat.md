@@ -17,7 +17,7 @@ Chat is a dashboard feature, not an adapter. It adds nothing to the MCP surface 
 
 ## Two Instances, One Member
 
-A chat and a scheduled cycle for the same member can be running at the same moment. Both are Claude instances, both hold the same profile and state, and both can write. There is no lock anywhere in teamos. This section is the whole argument for why that is acceptable.
+A chat and a scheduled cycle for the same member can be running at the same moment. Both are Claude instances, both hold the same profile and state, and both can write. Nothing locks one out while the other works. This section is the whole argument for why that is acceptable.
 
 ### What the tools already guarantee
 
@@ -33,11 +33,11 @@ This was true before chat existed. The read-only design was written on the assum
 
 ### What the tools do not cover
 
-The JSON collections — `todo.json`, `schedule.json`, `inbox.json` / `sent.json` / `archives.json` — are never touched with `Edit` or `Write`. They are reached only through the teamos MCP tools, which read the file, modify a list in memory and write it back whole. Claude's read-before-write protection never sees them, and nothing else checks.
+The JSON collections — `todo.json`, `schedule.json`, `inbox.json` / `sent.json` / `archives.json` — are never touched with `Edit` or `Write`. They are reached only through the teamos MCP tools, which read the file, modify a list in memory and write it back whole. Claude's read-before-write protection never sees them.
 
-Almost every operation on them is additive: add a todo, add an event, deliver a message. For those, re-reading immediately before writing is enough — a concurrent add is lost only if the two writes interleave inside a single tick. So `addTodo`, `addEvent` and `_appendToMailbox` now validate, create the directory, then read and write back-to-back with **no `await` in between**. That is the whole fix. It is three functions and no new abstraction.
+**`todo.json` has a lock**, held across processes from the read to the write (see `docs/tasks.md`, **Concurrent writers**). It needs one because other members and the dashboard write to it too, and a lost write there is a question nobody ever answers.
 
-The non-additive operations — `updateTodo`, `completeTodo`, `archiveMessage`, `unarchiveMessage`, `acknowledgeDue` — are not protected, and deliberately so. Closing them honestly means a real compare-and-swap, which is a layer this codebase does not have and does not want for the sake of a race whose realistic outcome is one member archiving a message twice.
+The others do without. Almost every operation on them is additive: add an event, deliver a message. For those, re-reading immediately before writing is enough, so `addEvent` and `_appendToMailbox` validate, create the directory, then read and write back-to-back with **no `await` in between**. The non-additive ones (`archiveMessage`, `unarchiveMessage`, `acknowledgeDue`) are not protected, and deliberately so: the realistic outcome of that race is one member archiving a message twice.
 
 ### What is left: semantics
 
@@ -50,6 +50,18 @@ That is a coordination problem, not a concurrency-control problem, and the defen
 - The cycle-completion event and the changed-file list stop the chat instance answering from a picture that has gone stale.
 
 None of this is enforcement. It is the honest position: the structural races are closed, the semantic one is managed, and a member that is bad at sharing a desk with itself will still occasionally make a mess.
+
+## Chat About This
+
+A message or a task has a **Chat about this** button. It opens a chat with the member who sent the message or assigned the task (for a member's own todo, that member) and puts the item in front of them, so the human can type "why not the other option?" with nothing to explain or paste.
+
+- **It is context, not a turn.** The item is its own section of the prompt, "What This Chat Is About". It says the human pressed the button and has typed none of it. Nothing is added to the transcript and no agent is spawned until the human says something.
+- **The server reads the item.** The browser sends only `about: { messageId }` or `about: { member, todoId }`; `scripts/lib/chat/about.mjs` reads the content and works out who the chat is with. A task brings its linked message, and a message brings the tasks linked to it.
+- **An open chat is reused.** One chat per member still holds. If one is open, the item is added to it, and the pane shows each item it is about. Pressing the button again on the same item refreshes it.
+- **It is a copy from that moment**, kept with the session through restarts and **Continue**, and named in the archived record.
+- **Settling a task in chat doesn't close it by itself.** Only the member can judge that, so the section gives them the exact `close_assigned_todo` call and `agent-rules/chat.md` tells them to make it. Filing the transcript never counts as an answer.
+
+Humans and system members don't chat, so the button is missing on their messages, and on one's own.
 
 ## Session Lifecycle
 
@@ -125,6 +137,7 @@ claims are then released, and anything still left is logged. Attribution is best
 | Commit triggers / watches fired | **no** — those are wake signals for a cycle, and acknowledging them is a cycle's job |
 | Agent Tools (MCP) section | yes — the chat instance has the tools, so it is told about them |
 | Cycle rules, "execute a cycle at priority X" | **no** — replaced by `agent-rules/chat.md` |
+| What this chat is about | chat only — see **Chat About This** |
 | Conversation so far | chat only |
 | Files changed since the chat opened | chat only — see below |
 
@@ -218,7 +231,7 @@ All dashboard-only, all under `/api/chat`. None of it is visible to agents.
 | Route | Purpose |
 |---|---|
 | `GET /api/chat/status?member=<name>[&session=<id>]` | `{ midCycle, since?, session, gone, changedFiles }` — drives the pane's banners; `session=` is the tab's chat, which the poll keeps alive and reports `gone` if it has ended; also runs the idle sweep |
-| `POST /api/chat/sessions` | `{ member, human, continueFrom?, transcript? }` → the new session. `404` unknown member, `409` a chat is already open, `400` no identity |
+| `POST /api/chat/sessions` | `{ member, human, continueFrom?, transcript?, about? }` → the new session. `404` unknown member, `409` a chat is already open, `400` no identity. With `about`, `member` may be left out and an open chat is returned with the item added; `404` if the item is gone |
 | `POST /api/chat/sessions/:id/turn` | `{ text }` → SSE stream of `{ kind: 'text' \| 'tool' \| 'thinking' \| 'result' \| 'done' \| 'error' }` |
 | `GET /api/chat/sessions/:id` | the session and its transcript (how a reloaded tab re-adopts a chat) |
 | `DELETE /api/chat/sessions/:id[?persist=0]` | end the chat; files the transcript unless `persist=0` |
@@ -260,7 +273,7 @@ Within that boundary, a chat session has the same reach a cycle does. That is a 
 
 Not built, deliberately:
 
-- **A lease, lock or compare-and-swap layer.** See **Two Instances, One Member**: the built-in tools cover the files that matter, the JSON collections are cheap to make additively safe, and the residual risk is semantic — which no locking scheme addresses.
-- **Atomic writes (write-tmp-then-rename) in the adapters.** Still worth doing on its own merits — it removes the torn-file window on a crash — but it is not what makes chat safe and it was not needed to get here.
+- **A lease on the member, or locks on the rest.** See **Two Instances, One Member**: the built-in tools cover the files that matter, `todo.json` has its lock, the other JSON collections are safe enough additively, and the residual risk is semantic — which no locking scheme addresses.
+- **Atomic writes (write-tmp-then-rename) in the other adapters.** `todo.json` has them. Still worth doing elsewhere on their own merits — it removes the torn-file window on a crash — but it is not what makes chat safe.
 - **A shared shape for saved chats and messages.** Saved sessions are a second on-disk shape for conversation state next to the one messages have. They live under `.logs/` because they are working state, not records: the archived message stays the record.
 - **Joining a running cycle** stays off the table for the reason at the top of this document.

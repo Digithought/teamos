@@ -13,13 +13,13 @@ import type { Effort } from './effort';
 /**
  * What a message to a human member wants from them.
  *
- * A new thread (no `replyTo`) with a human in `to`/`cc` must carry one; a
+ * A new thread (no `replyTo`) with a human in `to`/`cc` must be an `fyi`; a
  * reply needs none. Messages from before this rule have none and read as
  * untagged.
- *   - `decide` — exactly one standalone question, with `default` and
- *     `defaultBy`. Silence means the default goes ahead.
  *   - `fyi` — nothing needed. Filed to the human's archives and their FYI
  *     digest, never their inbox.
+ *   - `decide` — only on stored messages: a question from before questions
+ *     became tasks. Sending one is refused; use `assign_todo` (todo.d.ts).
  */
 export type Ask = 'decide' | 'fyi';
 
@@ -33,32 +33,28 @@ export interface EffortArgs {
 
 /** Ask fields a sender may set on `send_message` (and, minus `resolves`, `supersede_message`). */
 export interface AskArgs {
-	ask?: Ask;
-	/** decide only, required: one line saying what happens if there is no answer. */
-	default?: string;
-	/** decide only, required: ISO date after which the default goes ahead. A bare date runs to the end of that day, UTC. */
-	defaultBy?: string;
+	ask?: 'fyi';
 	/**
-	 * Id of a decide YOU sent whose `defaultBy` has passed unanswered: this
+	 * Id of an old decide YOU sent whose `defaultBy` has passed unanswered: this
 	 * message reports the default was applied and closes it. Threads under the
 	 * question; filed to the human's archives.
 	 */
 	resolves?: string;
-	/**
-	 * decide only: page the human's phone. Only when the fix needs something
-	 * only they can do or approve AND waiting until they next read their inbox
-	 * would cause real harm (outage, money, security, data loss, launch-day
-	 * breakage).
-	 */
-	urgent?: boolean;
 }
 
 /** Ask state on a stored message. `resolvedBy` / `resolvedAt` / `resolution` are written by the adapter. */
-export interface AskState extends AskArgs {
-	/** decide: the message that closed it — the human's reply, or the sender's `resolves`. */
+export interface AskState extends Omit<AskArgs, 'ask'> {
+	ask?: Ask;
+	/** decide: one line saying what happens if there is no answer. */
+	default?: string;
+	/** decide: ISO date after which the default goes ahead. A bare date runs to the end of that day, UTC. */
+	defaultBy?: string;
+	/** decide: the human's phone was paged about it. */
+	urgent?: boolean;
+	/** decide: the message that closed it — the human's reply, or the sender's `resolves`. Its own id when no message did. */
 	resolvedBy?: string;
 	resolvedAt?: string;
-	resolution?: 'answered' | 'default-applied';
+	resolution?: 'answered' | 'default-applied' | 'withdrawn';
 }
 
 /**
