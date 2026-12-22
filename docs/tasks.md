@@ -233,7 +233,7 @@ Longer text comes from standard input. `--json` prints JSON; `--help` prints thi
 
 ## Dashboard
 
-**My tasks** (`#/tasks`) is a human's list: what others are waiting on, with who asked, the default and when it applies, then their own items. **Answer** opens a box whose text goes to the asker; **Done** answers "Done."; **Chat about this** opens a chat with whoever asked, with the task already in it ([chat.md](chat.md#chat-about-this)). A question sent as an old `ask: decide` message that never became a task still shows there. A member's **Todos** tab shows the same items; on an AI member's list a person can withdraw what they assigned but not answer for the member.
+**My tasks** (`#/tasks`) is a human's list by priority, urgent and overdue items first in each. What someone else is waiting on shows who asked, the default and when it applies. **Answer** opens a box whose text goes to the asker; **Done** answers "Done."; **Chat about this** opens a chat with whoever asked, with the task already in it ([chat.md](chat.md#chat-about-this)). A question sent as an old `ask: decide` message that never became a task still shows there. A member's **Todos** tab shows the same items; on an AI member's list a person can withdraw what they assigned but not answer for the member.
 
 The page works one item at a time, through the adapter's lock, never by saving a whole list:
 
