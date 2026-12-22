@@ -29,8 +29,7 @@ export default defineConfig(async () => {
 	const scheduleAdapterName: string = config.schedule?.adapter || 'file';
 	const messagingAdapter = await createMessagingAdapter(adapterName, config, teamDir);
 	const scheduleAdapter = await createScheduleAdapter(scheduleAdapterName, config, teamDir);
-	// Chat reads the member's todos as well, so it needs the tasks adapter the
-	// dashboard itself has never had to instantiate.
+	// The messaging adapter is passed on so answers are sent by the one the dashboard reads with.
 	const tasksAdapter = await createTasksAdapter(config.tasks?.adapter || 'file', config, teamDir, { messaging: messagingAdapter });
 	const chat = new ChatSessions({
 		teamDir,
@@ -48,6 +47,7 @@ export default defineConfig(async () => {
 				siblingDir: resolve(projectRoot, 'tess'),
 				messagingAdapter,
 				messagingAdapterName: adapterName,
+				tasksAdapter,
 				scheduleAdapter,
 				scheduleAdapterName,
 				auth: config.auth,

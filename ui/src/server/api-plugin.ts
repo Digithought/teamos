@@ -12,7 +12,7 @@ interface AskState {
 	resolves?: string;
 	resolvedBy?: string;
 	resolvedAt?: string;
-	resolution?: 'answered' | 'default-applied';
+	resolution?: 'answered' | 'default-applied' | 'withdrawn';
 	/** decide only: the sender paged the human's phone. */
 	urgent?: boolean;
 }
@@ -124,6 +124,31 @@ interface MessagingAdapter {
 	deleteArchivedMessage(member: string, id: string): Promise<void>;
 }
 
+/** See scripts/lib/tasks/index.mjs. `from` is set on an item another member assigned. */
+interface TodoItem {
+	id: string;
+	title: string;
+	priority: string;
+	status?: 'blocked';
+	from?: string;
+	messageId?: string;
+	defaultBy?: string;
+	[field: string]: unknown;
+}
+
+interface TasksAdapter {
+	listTodos(member: string): Promise<TodoItem[]>;
+	addTodo(member: string, input: object): Promise<{ id: string }>;
+	updateTodo(member: string, id: string, patch: object): Promise<void>;
+	removeTodo(member: string, id: string): Promise<void>;
+	completeTodo(member: string, id: string, options?: { answer?: string }): Promise<{ messageId?: string }>;
+	assignTodo(from: string, input: object): Promise<{ id: string }>;
+	closeAssignedTodo(
+		from: string,
+		input: { member: string; id: string; outcome: string; note?: string },
+	): Promise<{ messageId?: string }>;
+}
+
 interface ScheduleEvent {
 	id: string;
 	title: string;
@@ -180,6 +205,8 @@ interface ChatSessionInfo {
 	/** Where a continued chat resumed an earlier one. */
 	breaks: { index: number; at: string; wrappedUp: boolean }[];
 	continues: { id: string; messageId: string | null; at: string } | null;
+	/** Messages and tasks the human opened it on, oldest first (scripts/lib/chat/about.mjs). */
+	about: { kind: 'message' | 'task'; title: string; messageId?: string; member?: string; todoId?: string; at: string }[];
 	/** Cycles of this member that finished while the chat was open. */
 	cycleCompletions: { at: string; exitCode: number }[];
 }
@@ -202,8 +229,10 @@ interface ChatController {
 	/** Resolves once chats saved by the previous dashboard process are restored. */
 	ready(): Promise<void>;
 	create(args: {
-		member: string;
+		/** Optional with `about`, which decides it. */
+		member?: string;
 		human: string;
+		about?: { messageId?: string; member?: string; todoId?: string };
 		continueFrom?: string;
 		transcript?: ChatTranscriptEntry[];
 	}): Promise<unknown>;
@@ -279,6 +308,7 @@ interface ApiOptions {
 	siblingPort?: number;
 	messagingAdapter: MessagingAdapter;
 	messagingAdapterName: string;
+	tasksAdapter: TasksAdapter;
 	scheduleAdapter: ScheduleAdapter;
 	scheduleAdapterName: string;
 	auth?: AuthConfig;
@@ -487,7 +517,7 @@ function updateFrontmatterFields(content: string, patch: ProfileFields & { body?
 }
 
 export function teamosApi(opts: ApiOptions): Plugin {
-	const { teamDir, siblingDir, messagingAdapter, messagingAdapterName, scheduleAdapter, chat, logs } = opts;
+	const { teamDir, siblingDir, messagingAdapter, messagingAdapterName, tasksAdapter, scheduleAdapter, chat, logs } = opts;
 	const siblingPort = opts.siblingPort ?? 3004;
 	const ticketsDir = opts.ticketsDir ?? null;
 	let ticketsAvailable: boolean | null = null;
@@ -531,16 +561,14 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		const manifest = await readJson(join(teamDir, 'members.json'), { members: [] });
 		return Promise.all(
 			manifest.members.map(async (m: Record<string, unknown>) => {
-				const dir = join(teamDir, 'members', m.name as string);
 				const inboxSummaries = await messagingAdapter.listInbox(m.name as string).catch(() => []);
-				const todos = await readJson(join(dir, 'todo.json'), { items: [] });
-				const items: any[] = todos.items ?? [];
+				const items = await tasksAdapter.listTodos(m.name as string).catch(() => []);
 				const events = await scheduleAdapter.listEvents(m.name as string).catch(() => []);
 				return {
 					...m,
 					inboxCount: inboxSummaries.length,
 					todoCount: items.length,
-					blockedCount: items.filter((t: any) => t.status === 'blocked').length,
+					blockedCount: items.filter((t) => t.status === 'blocked').length,
 					eventCount: events.length,
 				};
 			}),
@@ -551,7 +579,7 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		const dir = join(teamDir, 'members', name);
 		const profileRaw = await readText(join(dir, 'profile.md'));
 		const state = await readText(join(dir, 'state.md'));
-		const todos = await readJson(join(dir, 'todo.json'), { items: [] });
+		const todos = { items: await listTodos(name) };
 		const events = await scheduleAdapter.listEvents(name).catch(() => []);
 		return {
 			name,
@@ -777,12 +805,46 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		return messagingAdapter.sendMessage(msg);
 	}
 
+	// ─── Todos ───────────────────────────────────────────────────────────────
+	//
+	// Every change goes through the tasks adapter, one item at a time: agents
+	// write the same lists, so a whole list sent back by a browser would undo
+	// whatever they did since it was loaded.
+
+	/** A member's items, with whether the default of each has come due. */
+	async function listTodos(name: string) {
+		const now = Date.now();
+		const items = await tasksAdapter.listTodos(name).catch(() => [] as TodoItem[]);
+		return items.map((item) => ({ ...item, overdue: now > defaultDeadline(item.defaultBy) }));
+	}
+
+	/** The adapter would create a list for any name; the dashboard only offers the roster's. */
+	async function requireMember(name: string) {
+		const { members } = await readJson(join(teamDir, 'members.json'), { members: [] });
+		if ((members ?? []).some((m: any) => m?.name === name)) return;
+		throw Object.assign(new Error(`${name} is not in members.json`), { status: 404 });
+	}
+
+	/** Who is acting: the signed-in person where the proxy says, else who the browser picked. */
+	async function actingAs(req: IncomingMessage, claimed: unknown): Promise<string | null> {
+		const identity = await resolveIdentity(req);
+		if (identity.locked) return identity.name;
+		return typeof claimed === 'string' && claimed ? claimed : null;
+	}
+
+	/** Add to a list: an assigned task when someone else is adding it, else the owner's own todo. */
+	async function addTodo(req: IncomingMessage, name: string, { from, ...input }: Record<string, unknown>) {
+		const actor = await actingAs(req, from);
+		if (actor && actor !== name) return tasksAdapter.assignTodo(actor, { ...input, member: name });
+		return tasksAdapter.addTodo(name, input);
+	}
+
 	// ─── Attention: what a human member needs to see ─────────────────────────
 	//
-	// Agents tag a new thread to a human `ask: decide` (one question, with a
-	// default that goes ahead after defaultBy) or `ask: fyi` (no attention
-	// needed; the adapter files it straight to the human's archives). The
-	// "Needs you" view lists open decides; the FYI digest lists recent fyi.
+	// `ask: fyi` needs nothing from them: the adapter files it straight to their
+	// archives and the digest lists recent ones. Questions are tasks on their
+	// list; `needs` is only the `ask: decide` messages from before that which no
+	// task was made from yet (migration 001 makes them).
 
 	/** How far back the FYI digest reaches. */
 	const FYI_DAYS = 14;
@@ -810,13 +872,14 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		);
 		const now = Date.now();
 		const since = now - FYI_DAYS * 86_400_000;
+		const tasked = new Set((await listTodos(member)).map((t) => t.messageId).filter(Boolean));
 		const needs: object[] = [];
 		const fyi: object[] = [];
 		for (const m of (await readCachedMessages([...ids])).values()) {
 			if (m.from === member || m.supersededBy || system.has(m.from)) continue;
 			if (!(m.to ?? []).includes(member) && !(m.cc ?? []).includes(member)) continue;
 			if (m.ask === 'decide' && !m.resolvedBy) {
-				const deadline = defaultDeadline(m.defaultBy);
+				if (tasked.has(m.id)) continue;
 				needs.push({
 					id: m.id,
 					from: m.from,
@@ -825,7 +888,7 @@ export function teamosApi(opts: ApiOptions): Plugin {
 					default: m.default ?? '',
 					defaultBy: m.defaultBy ?? '',
 					urgent: m.urgent === true,
-					overdue: Number.isFinite(deadline) && now > deadline,
+					overdue: now > defaultDeadline(m.defaultBy),
 				});
 			} else if (m.ask === 'fyi' && Date.parse(m.sentAt) >= since) {
 				fyi.push({ id: m.id, from: m.from, subject: m.subject, sentAt: m.sentAt, preview: previewOf(m.body) });
@@ -1230,8 +1293,8 @@ export function teamosApi(opts: ApiOptions): Plugin {
 						}
 
 						if (path === '/api/chat/sessions' && method === 'POST') {
-							const { member, human, continueFrom, transcript } = JSON.parse(await readBody(req));
-							const session = await chat.create({ member, human, continueFrom, transcript });
+							const { member, human, continueFrom, transcript, about } = JSON.parse(await readBody(req));
+							const session = await chat.create({ member, human, continueFrom, transcript, about });
 							return json(res, chat.summarize(session), 201);
 						}
 
@@ -1410,12 +1473,36 @@ export function teamosApi(opts: ApiOptions): Plugin {
 					match = path.match(/^\/api\/members\/([^/]+)\/todos$/);
 					if (match) {
 						const name = decodeURIComponent(match[1]);
-						const todosPath = join(teamDir, 'members', name, 'todo.json');
-						if (method === 'GET') return json(res, await readJson(todosPath, { items: [] }));
-						if (method === 'PUT') {
-							const data = JSON.parse(await readBody(req));
-							await writeFile(todosPath, JSON.stringify(data, null, '\t'), 'utf-8');
+						await requireMember(name);
+						if (method === 'GET') return json(res, { items: await listTodos(name) });
+						if (method === 'POST') {
+							return json(res, await addTodo(req, name, JSON.parse(await readBody(req))), 201);
+						}
+					}
+
+					match = path.match(/^\/api\/members\/([^/]+)\/todos\/([^/]+)(?:\/(complete|close))?$/);
+					if (match) {
+						const name = decodeURIComponent(match[1]);
+						const id = decodeURIComponent(match[2]);
+						const action = match[3];
+						await requireMember(name);
+						if (!action && method === 'PATCH') {
+							await tasksAdapter.updateTodo(name, id, JSON.parse(await readBody(req)));
 							return json(res, { ok: true });
+						}
+						if (!action && method === 'DELETE') {
+							await tasksAdapter.removeTodo(name, id);
+							return json(res, { ok: true });
+						}
+						if (action === 'complete' && method === 'POST') {
+							const { answer } = JSON.parse((await readBody(req)) || '{}');
+							return json(res, await tasksAdapter.completeTodo(name, id, { answer }));
+						}
+						// The asker takes back what they assigned; the adapter checks it was them.
+						if (action === 'close' && method === 'POST') {
+							const { from, outcome, note } = JSON.parse(await readBody(req));
+							const asker = (await actingAs(req, from)) ?? '';
+							return json(res, await tasksAdapter.closeAssignedTodo(asker, { member: name, id, outcome, note }));
 						}
 					}
 
@@ -1462,8 +1549,8 @@ export function teamosApi(opts: ApiOptions): Plugin {
 					// a way out of .logs/, say) — one line, not a stack.
 					if (err.status && err.status < 500) console.warn('[teamos-api]', method, path, err.status, err.message);
 					else console.error('[teamos-api]', err);
-					// Chat and log errors carry the status they mean (404 unknown
-					// member or log, 409 a chat already open, 400 a bad log name, 410
+					// Chat, log and task errors carry the status they mean (404 unknown
+					// member, log or task, 409 a chat already open, 400 a bad log name, 410
 					// a chat that has ended); everything else is a 500. A chat that
 					// has gone says what happened to it, so the pane can offer to
 					// continue it.
