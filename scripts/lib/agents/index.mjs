@@ -98,6 +98,7 @@ export function buildMcpEnv(mcpContext) {
  * @param {{ sessionId: string, message: string }} [options.resume] - continue a session instead
  *   of starting a cycle (only for agentSupportsResume agents; `prompt` is still the system prompt)
  * @param {(sessionId: string) => void} [options.onSession] - told the session id once known
+ * @param {(pid: number) => void} [options.onSpawn] - told the agent's process id
  */
 export async function runAgent(agentName, prompt, cwd, logFile, mcpContext, options = {}) {
 	const adapter = agents[agentName];
@@ -122,6 +123,7 @@ export async function runAgent(agentName, prompt, cwd, logFile, mcpContext, opti
 	try {
 		return await new Promise((resolve, reject) => {
 			const child = spawn(...spawnArgs);
+			if (child.pid) options.onSpawn?.(child.pid);
 			let idleTimer = null;
 			let resultExitCode = null;
 			let settled = false;

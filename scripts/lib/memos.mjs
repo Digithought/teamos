@@ -1,5 +1,6 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { replaceFile } from './lock.mjs';
 import { PRIORITY_ORDER } from './scheduler.mjs';
 
 /**
@@ -50,14 +51,14 @@ export async function readMemoMark(teamDir, member) {
 	}
 }
 
-/** Advance the member's mark to `through` (ms). Never moves it backwards. */
+/** Advance the member's mark to `through` (ms). Never moves it backwards. Only the runner holding the member's claim calls this. */
 export async function acknowledgeMemos(teamDir, member, through) {
 	if (through == null) return;
 	const current = await readMemoMark(teamDir, member);
 	if (current != null && current >= through) return;
 	const path = markPath(teamDir, member);
 	await mkdir(dirname(path), { recursive: true });
-	await writeFile(path, `${JSON.stringify({ seenThrough: new Date(through).toISOString() }, null, '\t')}\n`, 'utf-8');
+	await replaceFile(path, `${JSON.stringify({ seenThrough: new Date(through).toISOString() }, null, '\t')}\n`);
 }
 
 /**

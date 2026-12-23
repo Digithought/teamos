@@ -2,18 +2,19 @@ import { appendFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { agentSupportsResume, runAgent } from './agents/index.mjs';
+import { checkStop, claimMember, MAIN, otherRunners, splitBusy, waitWhilePaused } from './claims.mjs';
+import { checkLink, lanePromptLines } from './lane.mjs';
 import { buildCleanupPrompt, leftoversSince, readClaims, snapshotDirty, withoutClaimed } from './leftovers.mjs';
+import { procId } from './lock.mjs';
 import { acknowledgeMemos, buildMemosSection } from './memos.mjs';
 import { PRIORITY_ORDER, normalizeVruntimes, pickNextPriority, rotateAfter } from './scheduler.mjs';
 import {
 	buildLogPath,
 	buildToolsPromptSection,
-	checkStop,
 	formatTimestamp,
 	readTextOrEmpty,
-	waitWhilePaused,
 } from './util.mjs';
-import { CC_PRIORITY, getMembersWithWork, inboxPriority, resolveCycleSettings } from './work-detection.mjs';
+import { CC_PRIORITY, getMembersWithWork, inboxPriority, memberHasWork, resolveCycleSettings } from './work-detection.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -249,9 +250,10 @@ async function buildWatchesSection(member, watchesAdapter) {
 /**
  * Returns `{ prompt, delivered }`. `delivered.watches` is exactly what the
  * prompt showed; the runner acknowledges that set on a clean exit, never a
- * fresh read that could include something observed mid-cycle.
+ * fresh read that could include something observed mid-cycle. `lane` is the
+ * lane this runner is (lane.mjs), if it is one.
  */
-export async function buildCyclePrompt(member, priority, teamDir, adapters = {}) {
+export async function buildCyclePrompt(member, priority, teamDir, adapters = {}, lane = null) {
 	const memberDir = join(teamDir, 'members', member.name);
 	const rulesFile = join(TEAMOS_ROOT, 'agent-rules', 'cycle.md');
 
@@ -365,6 +367,7 @@ export async function buildCyclePrompt(member, priority, teamDir, adapters = {})
 		'## Cycle Rules',
 		'',
 		rules,
+		...(lane ? lanePromptLines(lane) : []),
 		'',
 		'----',
 		'',
@@ -396,11 +399,14 @@ async function resolveLeftovers({
 	settings,
 	treeBefore,
 	sessionId,
+	onSpawn,
 }) {
 	try {
 		// Paths a dashboard chat changed during the cycle are the chat's to resolve, not this member's.
+		// Chats work in the main checkout, so their claims say nothing about a lane's.
+		const chatClaims = async () => (opts.lane ? {} : readClaims(teamDir));
 		const after = snapshotDirty(repoRoot, teamDir);
-		const left = withoutClaimed(leftoversSince(treeBefore, after), await readClaims(teamDir), after);
+		const left = withoutClaimed(leftoversSince(treeBefore, after), await chatClaims(), after);
 		if (left.length === 0) return;
 		const list = left.map((l) => `${l.status} ${l.path}`).join(', ');
 		console.log(`[runner] ${member.name} left ${left.length} uncommitted change(s): ${list}`);
@@ -413,9 +419,10 @@ async function resolveLeftovers({
 		const code = await runAgent(opts.agent, prompt, repoRoot, currentLog, mcpContext, {
 			resume: { sessionId, message: buildCleanupPrompt(left) },
 			agentOptions: { model: settings.model, effort: settings.effort },
+			onSpawn,
 		});
 		const afterCleanup = snapshotDirty(repoRoot, teamDir);
-		const still = withoutClaimed(leftoversSince(treeBefore, afterCleanup), await readClaims(teamDir), afterCleanup);
+		const still = withoutClaimed(leftoversSince(treeBefore, afterCleanup), await chatClaims(), afterCleanup);
 		if (still.length > 0) {
 			console.warn(
 				`[runner] ${member.name} still left ${still.length} change(s) after cleanup (exit ${code}): ${still.map((l) => l.path).join(', ')}`,
@@ -426,6 +433,120 @@ async function resolveLeftovers({
 	} catch (err) {
 		console.error(`[runner] Leftover check failed for ${member.name}: ${err.message}`);
 	}
+}
+
+/** Run one member's cycle, the caller holding their `claim`. Returns the error a failed agent left, or null. */
+async function runMember({ member, claim, priority, cycleCount, opts, teamDir, logsDir, version, repoRoot, failureState, adapters }) {
+	let error = null;
+	// Whoever takes over this claim, should the runner die, has to know which process to end.
+	const onSpawn = (pid) => {
+		claim.update({ agent: procId(pid) }).catch(() => {});
+	};
+	const currentLog = buildLogPath(logsDir, member.name, priority);
+	const settings = await resolveCycleSettings(member.name, priority, teamDir, adapters, {
+		model: opts.model,
+		effort: opts.effort,
+	});
+	const effortLine = `${settings.effort}${settings.setBy.length ? ` (set by ${settings.setBy.join(', ')})` : ''}`;
+
+	console.log(
+		[
+			`${'─'.repeat(72)}`,
+			`  ${member.name} (${member.title})`,
+			`  Priority: ${priority}  |  Cycle: ${cycleCount}`,
+			`  Model: ${settings.model}  |  Effort: ${effortLine}`,
+			`  Log: ${currentLog}`,
+			`${'─'.repeat(72)}`,
+		].join('\n'),
+	);
+
+	await writeFile(
+		currentLog,
+		[
+			`Member: ${member.name} (${member.title})`,
+			`Priority: ${priority}`,
+			...(opts.lane ? [`Lane: ${opts.lane.name}`] : []),
+			`Agent: ${opts.agent}`,
+			`Model: ${settings.model}`,
+			`Effort: ${effortLine}`,
+			`TeamOS: ${version}`,
+			`Started: ${new Date().toISOString()}`,
+			'═'.repeat(72),
+			'',
+		].join('\n'),
+	);
+
+	// Capture cycleStart before building the prompt so acknowledgeDue uses
+	// the same "now" the agent saw — events that become due mid-cycle wait
+	// for the next pass instead of being silently advanced.
+	const cycleStart = new Date();
+	const { prompt, delivered } = await buildCyclePrompt(member, priority, teamDir, adapters, opts.lane);
+	const mcpContext =
+		adapters.messaging || adapters.tasks || adapters.schedule || adapters.triggers || adapters.watches
+			? {
+					teamDir,
+					memberName: member.name,
+					messagingAdapterName: opts.messaging,
+					tasksAdapterName: opts.tasks,
+					scheduleAdapterName: opts.schedule,
+					triggersAdapterName: opts.triggers,
+					watchesAdapterName: opts.watches,
+				}
+			: undefined;
+	const treeBefore = opts.leftoverCheck ? snapshotDirty(repoRoot, teamDir) : null;
+	let sessionId = null;
+	const exitCode = await runAgent(opts.agent, prompt, repoRoot, currentLog, mcpContext, {
+		agentOptions: { model: settings.model, effort: settings.effort },
+		onSession: (id) => {
+			sessionId ??= id;
+		},
+		onSpawn,
+	});
+	if (exitCode === 0 && treeBefore) {
+		await resolveLeftovers({
+			member,
+			prompt,
+			repoRoot,
+			teamDir,
+			currentLog,
+			mcpContext,
+			opts,
+			settings,
+			treeBefore,
+			sessionId,
+			onSpawn,
+		});
+	}
+
+	if (exitCode !== 0) {
+		failureState.consecutive++;
+		error = `Agent exited with code ${exitCode} for member: ${member.name}`;
+		console.error(`\n${error}`);
+		console.error(`Log: ${currentLog}`);
+	} else {
+		failureState.consecutive = 0;
+		// Only acknowledge on success — on failure, due events fire again
+		// next cycle (at-least-once semantics).
+		if (adapters.schedule) {
+			await adapters.schedule.acknowledgeDue(member.name, cycleStart).catch((err) => {
+				console.error(`[runner] acknowledgeDue failed for ${member.name}: ${err.message}`);
+			});
+		}
+		// Commit triggers need no post-cycle acknowledgement: pendingMatches
+		// advances the scan cursor eagerly (before the agent runs) and a match,
+		// once found, is durable until the agent calls clear_trigger_matches —
+		// see triggers/file.mjs.
+		if (adapters.watches) {
+			await adapters.watches.acknowledgeObservations(member.name, delivered.watches).catch((err) => {
+				console.error(`[runner] watches.acknowledgeObservations failed for ${member.name}: ${err.message}`);
+			});
+		}
+		await acknowledgeMemos(teamDir, member.name, delivered.memosThrough).catch((err) => {
+			console.error(`[runner] acknowledgeMemos failed for ${member.name}: ${err.message}`);
+		});
+	}
+
+	return error;
 }
 
 export async function runCycle({
@@ -445,17 +566,19 @@ export async function runCycle({
 	wake = null,
 }) {
 	let memberRuns = 0;
+	let skipped = 0;
+	let lastServed = null;
 	let lastError = null;
 	let stopped = false;
 	let preempted = false;
 
 	for (const member of membersWithWork) {
 		if (useTimeout && Date.now() - startTime >= MAX_RUN_MS) break;
-		if (await checkStop(teamDir)) {
+		if (await checkStop(teamDir, opts.runner)) {
 			stopped = true;
 			break;
 		}
-		if ((await waitWhilePaused(teamDir)) === 'stop') {
+		if ((await waitWhilePaused(teamDir, opts.runner)) === 'stop') {
 			stopped = true;
 			break;
 		}
@@ -474,112 +597,47 @@ export async function runCycle({
 				`[runner] ${failureState.consecutive} consecutive failure(s) — backing off ${Math.round(delay / 1000)}s before next member.`,
 			);
 			await new Promise((r) => setTimeout(r, delay));
-			if (await checkStop(teamDir)) {
+			if (await checkStop(teamDir, opts.runner)) {
 				stopped = true;
 				break;
 			}
 		}
 
-		memberRuns++;
-		const currentLog = buildLogPath(logsDir, member.name, priority);
-		const settings = await resolveCycleSettings(member.name, priority, teamDir, adapters, {
-			model: opts.model,
-			effort: opts.effort,
-		});
-		const effortLine = `${settings.effort}${settings.setBy.length ? ` (set by ${settings.setBy.join(', ')})` : ''}`;
-
-		console.log(
-			[
-				`${'─'.repeat(72)}`,
-				`  ${member.name} (${member.title})`,
-				`  Priority: ${priority}  |  Cycle: ${cycleCount}`,
-				`  Model: ${settings.model}  |  Effort: ${effortLine}`,
-				`  Log: ${currentLog}`,
-				`${'─'.repeat(72)}`,
-			].join('\n'),
-		);
-
-		await writeFile(
-			currentLog,
-			[
-				`Member: ${member.name} (${member.title})`,
-				`Priority: ${priority}`,
-				`Agent: ${opts.agent}`,
-				`Model: ${settings.model}`,
-				`Effort: ${effortLine}`,
-				`TeamOS: ${version}`,
-				`Started: ${new Date().toISOString()}`,
-				'═'.repeat(72),
-				'',
-			].join('\n'),
-		);
-
-		// Capture cycleStart before building the prompt so acknowledgeDue uses
-		// the same "now" the agent saw — events that become due mid-cycle wait
-		// for the next pass instead of being silently advanced.
-		const cycleStart = new Date();
-		const { prompt, delivered } = await buildCyclePrompt(member, priority, teamDir, adapters);
-		const mcpContext =
-			adapters.messaging || adapters.tasks || adapters.schedule || adapters.triggers || adapters.watches
-				? {
-						teamDir,
-						memberName: member.name,
-						messagingAdapterName: opts.messaging,
-						tasksAdapterName: opts.tasks,
-						scheduleAdapterName: opts.schedule,
-						triggersAdapterName: opts.triggers,
-						watchesAdapterName: opts.watches,
-					}
-				: undefined;
-		const treeBefore = opts.leftoverCheck ? snapshotDirty(repoRoot, teamDir) : null;
-		let sessionId = null;
-		const exitCode = await runAgent(opts.agent, prompt, repoRoot, currentLog, mcpContext, {
-			agentOptions: { model: settings.model, effort: settings.effort },
-			onSession: (id) => {
-				sessionId ??= id;
-			},
-		});
-		if (exitCode === 0 && treeBefore) {
-			await resolveLeftovers({
-				member,
-				prompt,
-				repoRoot,
-				teamDir,
-				currentLog,
-				mcpContext,
-				opts,
-				settings,
-				treeBefore,
-				sessionId,
-			});
+		// One runner at a time has a member; one that is busy is skipped, not waited for.
+		const runner = opts.runner ?? MAIN;
+		if (opts.lane) await checkLink(opts.lane);
+		const claim = await claimMember(teamDir, member.name, runner);
+		if (!claim) {
+			skipped++;
+			console.log(`[runner] ${member.name} is running elsewhere — skipping.`);
+			continue;
 		}
-
-		if (exitCode !== 0) {
-			failureState.consecutive++;
-			lastError = `Agent exited with code ${exitCode} for member: ${member.name}`;
-			console.error(`\n${lastError}`);
-			console.error(`Log: ${currentLog}`);
-		} else {
-			failureState.consecutive = 0;
-			// Only acknowledge on success — on failure, due events fire again
-			// next cycle (at-least-once semantics).
-			if (adapters.schedule) {
-				await adapters.schedule.acknowledgeDue(member.name, cycleStart).catch((err) => {
-					console.error(`[runner] acknowledgeDue failed for ${member.name}: ${err.message}`);
-				});
+		try {
+			// This list was made before the members ahead of this one ran. With other
+			// runners about, one of them may have done this member's work since.
+			if ((await otherRunners(teamDir, runner)).length > 0 && !(await memberHasWork(member.name, priority, teamDir, adapters))) {
+				skipped++;
+				console.log(`[runner] ${member.name} has no ${priority} work left — skipping.`);
+				continue;
 			}
-			// Commit triggers need no post-cycle acknowledgement: pendingMatches
-			// advances the scan cursor eagerly (before the agent runs) and a match,
-			// once found, is durable until the agent calls clear_trigger_matches —
-			// see triggers/file.mjs.
-			if (adapters.watches) {
-				await adapters.watches.acknowledgeObservations(member.name, delivered.watches).catch((err) => {
-					console.error(`[runner] watches.acknowledgeObservations failed for ${member.name}: ${err.message}`);
-				});
-			}
-			await acknowledgeMemos(teamDir, member.name, delivered.memosThrough).catch((err) => {
-				console.error(`[runner] acknowledgeMemos failed for ${member.name}: ${err.message}`);
-			});
+			memberRuns++;
+			lastServed = member.name;
+			lastError =
+				(await runMember({
+					member,
+					claim,
+					priority,
+					cycleCount,
+					opts,
+					teamDir,
+					logsDir,
+					version,
+					repoRoot,
+					failureState,
+					adapters,
+				})) ?? lastError;
+		} finally {
+			await claim.release();
 		}
 
 		console.log(`\n  Complete: ${member.name}\n`);
@@ -596,7 +654,7 @@ export async function runCycle({
 		await syncAdapter.push(repoRoot, label);
 	}
 
-	return { memberRuns, stopped, lastError, preempted };
+	return { memberRuns, skipped, lastServed, stopped, lastError, preempted };
 }
 
 // ─── Pass execution ────────────────────────────────────────────────────────────
@@ -640,8 +698,9 @@ export async function runPass({
 
 	while (cycleCount < opts.maxCycles) {
 		// Probe host-side conditions before scanning for work. The adapter
-		// throttles itself, so calling this every cycle is cheap.
-		if (adapters.watches) {
+		// throttles itself, so calling this every cycle is cheap. The main loop
+		// does it for everyone; a lane only reads the results.
+		if (adapters.watches && !opts.lane) {
 			for (const member of members) {
 				await adapters.watches.poll(member.name).catch((err) => {
 					console.error(`[runner] watches.poll failed for ${member.name}: ${err.message}`);
@@ -653,10 +712,10 @@ export async function runPass({
 			return { cycleCount, totalMemberRuns, stopped: false, timedOut: true, passErrors };
 		}
 
-		if (await checkStop(teamDir)) {
+		if (await checkStop(teamDir, opts.runner)) {
 			return { cycleCount, totalMemberRuns, stopped: true, timedOut: false, passErrors };
 		}
-		if ((await waitWhilePaused(teamDir)) === 'stop') {
+		if ((await waitWhilePaused(teamDir, opts.runner)) === 'stop') {
 			return { cycleCount, totalMemberRuns, stopped: true, timedOut: false, passErrors };
 		}
 
@@ -690,18 +749,20 @@ export async function runPass({
 
 		// Scan all eligible priorities for work
 		const candidates = [];
+		const { free, busy } = await splitBusy(teamDir, members);
 		for (const priority of eligiblePriorities) {
 			if (isBudgetExhausted(priority)) continue;
 			const cadence = opts.cadences[priority];
 			if (cadence && Date.now() - (lastServedAt[priority] ?? 0) < cadence) continue;
-			const membersWithWork = await getMembersWithWork(members, priority, teamDir, adapters);
+			const membersWithWork = await getMembersWithWork(free, priority, teamDir, adapters);
 			if (membersWithWork.length > 0) {
 				candidates.push({ priority, members: membersWithWork });
 			}
 		}
 
 		if (candidates.length === 0) {
-			console.log('\n[runner] No work at any eligible priority.');
+			const elsewhere = busy.map((b) => `${b.name} (${b.runner})`).join(', ');
+			console.log(`\n[runner] No work at any eligible priority${elsewhere ? `; running elsewhere: ${elsewhere}` : ''}.`);
 			break;
 		}
 
@@ -745,11 +806,11 @@ export async function runPass({
 		});
 		totalMemberRuns += result.memberRuns;
 		if (result.lastError) passErrors.push(result.lastError);
+		// Nobody ran because other runners got to them first: this priority wasn't served.
+		if (result.memberRuns === 0 && result.skipped > 0 && !result.stopped) continue;
 		budgetSpent[pickedPriority] = (budgetSpent[pickedPriority] ?? 0) + result.memberRuns;
 		// The last member that actually ran: a cycle can yield to a wake early.
-		if (result.memberRuns > 0) {
-			lastServedMember[pickedPriority] = membersToRun[result.memberRuns - 1].name;
-		}
+		if (result.lastServed) lastServedMember[pickedPriority] = result.lastServed;
 		lastServedAt[pickedPriority] = Date.now();
 
 		// Advance vruntime for the served priority and normalize

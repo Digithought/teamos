@@ -1,12 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isEffort, optionalEffort, patchEffort } from '../effort.mjs';
-import { withLock } from '../lock.mjs';
+import { lockState } from '../lock.mjs';
 import { FileMessagingAdapter } from '../messaging/file.mjs';
 import { notifyUrgent } from '../messaging/push.mjs';
 import { PRIORITY_ORDER } from '../scheduler.mjs';
 import { checkDefault, isOverdue, oneLine } from './deadline.mjs';
-import { lockPath, membersWithLists, mutateTodos, readTodos } from './store.mjs';
+import { membersWithLists, mutateTodos, readTodos } from './store.mjs';
 
 /**
  * File-based tasks adapter.
@@ -126,7 +126,7 @@ export class FileTasksAdapter {
 
 	/** One process at a time settles an assigned item, so its asker hears once. */
 	_claim(id, fn) {
-		return withLock(lockPath(this.teamDir, `settle-${id.replace(/[^A-Za-z0-9._-]/g, '_')}`), fn);
+		return lockState(this.teamDir, `settle-${id.replace(/[^A-Za-z0-9._-]/g, '_')}`, fn);
 	}
 
 	/** members.json entries by name. */

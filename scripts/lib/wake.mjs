@@ -38,10 +38,11 @@ export const WAKE_MIN_GAP_MS = 10 * 60 * 1000;
  * @param {string} opts.teamDir
  * @param {Array<{name: string}>} opts.members — the members this runner cycles
  * @param {{ listInbox: (member: string) => Promise<Array<{from: string}>> }} opts.messaging
+ * @param {(member: string) => Promise<unknown>} [opts.isBusy] — another runner has the member; its marker waits, unused
  * @param {Record<string, number>} opts.consumed — member → mtime of the last marker taken (persisted by the caller)
  * @returns {null | { pending: () => Promise<boolean>, take: () => Promise<Array<{name: string}>> }}
  */
-export function createWake({ wakeDir, teamDir, members, messaging, consumed, now = () => Date.now(), log = console.log }) {
+export function createWake({ wakeDir, teamDir, members, messaging, consumed, isBusy = async () => false, now = () => Date.now(), log = console.log }) {
 	if (!wakeDir) return null;
 	const lastWakeAt = {};
 
@@ -62,7 +63,7 @@ export function createWake({ wakeDir, teamDir, members, messaging, consumed, now
 				(s) => s.mtimeMs,
 				() => 0,
 			);
-			if (mtime > (consumed[member.name] ?? 0)) fresh.push({ member, mtime });
+			if (mtime > (consumed[member.name] ?? 0) && !(await isBusy(member.name))) fresh.push({ member, mtime });
 		}
 		if (fresh.length === 0) return [];
 		const system = await systemSenders();

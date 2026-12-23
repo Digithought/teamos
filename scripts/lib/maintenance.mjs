@@ -1,7 +1,8 @@
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAgent } from './agents/index.mjs';
+import { replaceFile, updateJson } from './lock.mjs';
 import { summarizeLog } from './logs.mjs';
 import { buildLogPath, buildToolsPromptSection, formatTimestamp, readTextOrEmpty, slugify } from './util.mjs';
 
@@ -25,21 +26,19 @@ export async function runHousekeeping(teamDir, members) {
 	// 1. Archive expired memos
 	const memosPath = join(teamDir, 'memos.json');
 	try {
-		const raw = await readFile(memosPath, 'utf-8');
-		const memos = JSON.parse(raw);
-		const now = new Date();
-		const expired = (memos.items ?? []).filter((m) => m.expiresAt && new Date(m.expiresAt) < now);
-		if (expired.length > 0) {
+		await access(memosPath);
+		await updateJson(teamDir, 'memos', memosPath, {}, async (memos) => {
+			const now = new Date();
+			const expired = (memos.items ?? []).filter((m) => m.expiresAt && new Date(m.expiresAt) < now);
+			if (expired.length === 0) return;
 			const archiveDir = join(teamDir, 'archives');
 			await mkdir(archiveDir, { recursive: true });
 			for (const memo of expired) {
-				const archivePath = join(archiveDir, `memo-${slugify(memo.title)}.json`);
-				await writeFile(archivePath, `${JSON.stringify(memo, null, '\t')}\n`, 'utf-8');
+				await replaceFile(join(archiveDir, `memo-${slugify(memo.title)}.json`), `${JSON.stringify(memo, null, '\t')}\n`);
 			}
 			memos.items = memos.items.filter((m) => !expired.includes(m));
-			await writeFile(memosPath, `${JSON.stringify(memos, null, '\t')}\n`, 'utf-8');
 			fixed.push(`Archived ${expired.length} expired memo(s)`);
-		}
+		});
 	} catch (e) {
 		errors.push(`memos.json: ${e.message}`);
 	}
@@ -53,14 +52,14 @@ export async function runHousekeeping(teamDir, members) {
 	for (const member of members) {
 		const schedulePath = join(teamDir, 'members', member.name, 'schedule.json');
 		try {
-			const raw = await readFile(schedulePath, 'utf-8');
-			const schedule = JSON.parse(raw);
-			const stale = (schedule.events ?? []).filter((e) => !e.recurrence && new Date(e.time) < weekAgo);
-			if (stale.length > 0) {
+			await access(schedulePath);
+			// The lock is the schedule adapter's (schedule/file.mjs).
+			await updateJson(teamDir, `schedule-${member.name}`, schedulePath, {}, (schedule) => {
+				const stale = (schedule.events ?? []).filter((e) => !e.recurrence && new Date(e.time) < weekAgo);
+				if (stale.length === 0) return;
 				schedule.events = schedule.events.filter((e) => !stale.includes(e));
-				await writeFile(schedulePath, `${JSON.stringify(schedule, null, '\t')}\n`, 'utf-8');
 				fixed.push(`Pruned ${stale.length} stale event(s) from ${member.name}'s schedule`);
-			}
+			});
 		} catch {
 			/* missing file is fine */
 		}
@@ -69,20 +68,18 @@ export async function runHousekeeping(teamDir, members) {
 	// 3. Archive completed/cancelled projects
 	const projectsPath = join(teamDir, 'projects.json');
 	try {
-		const raw = await readFile(projectsPath, 'utf-8');
-		const manifest = JSON.parse(raw);
-		const done = (manifest.projects ?? []).filter((p) => p.status === 'completed' || p.status === 'cancelled');
-		if (done.length > 0) {
+		await access(projectsPath);
+		await updateJson(teamDir, 'projects', projectsPath, {}, async (manifest) => {
+			const done = (manifest.projects ?? []).filter((p) => p.status === 'completed' || p.status === 'cancelled');
+			if (done.length === 0) return;
 			const archiveDir = join(teamDir, 'archives');
 			await mkdir(archiveDir, { recursive: true });
 			for (const proj of done) {
-				const archivePath = join(archiveDir, `project-${slugify(proj.code)}.json`);
-				await writeFile(archivePath, `${JSON.stringify(proj, null, '\t')}\n`, 'utf-8');
+				await replaceFile(join(archiveDir, `project-${slugify(proj.code)}.json`), `${JSON.stringify(proj, null, '\t')}\n`);
 			}
 			manifest.projects = manifest.projects.filter((p) => !done.includes(p));
-			await writeFile(projectsPath, `${JSON.stringify(manifest, null, '\t')}\n`, 'utf-8');
 			fixed.push(`Archived ${done.length} completed/cancelled project(s)`);
-		}
+		});
 	} catch (e) {
 		errors.push(`projects.json: ${e.message}`);
 	}
