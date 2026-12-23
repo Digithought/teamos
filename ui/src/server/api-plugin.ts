@@ -295,6 +295,34 @@ interface LogReader {
 	read(member: string, name: string, opts: { tail?: number; from?: number; to?: number }): Promise<LogChunk>;
 }
 
+/** A note to a running agent, as the page shows it. See teamos/docs/running-notes.md. */
+interface RunningNote {
+	id: string;
+	from: string;
+	text: string;
+	sentAt: string;
+	wrapUp: boolean;
+	status: 'waiting' | 'delivered' | 'undelivered';
+	deliveredAt: string | null;
+	during: string | null;
+}
+
+/** `scripts/lib/notes/store.mjs`. Its errors carry the HTTP status to answer with. */
+interface NoteStore {
+	memberNotes(
+		teamDir: string,
+		member: string,
+	): Promise<{
+		run: { id: string; priority: string; startedAt: string; endedAt: string | null; live: boolean } | null;
+		notes: RunningNote[];
+		missed: RunningNote[];
+	}>;
+	sendNote(
+		teamDir: string,
+		note: { member: string; from: string | null; text: unknown; runId?: string; wrapUp?: boolean },
+	): Promise<RunningNote & { runId: string }>;
+}
+
 interface AuthConfig {
 	/** If false, identity headers are ignored — the dashboard trusts its own localStorage selection. */
 	trustProxy?: boolean;
@@ -315,6 +343,7 @@ interface ApiOptions {
 	auth?: AuthConfig;
 	chat?: ChatController;
 	logs?: LogReader;
+	notes?: NoteStore;
 	dashboards?: DashboardViews;
 }
 
@@ -522,7 +551,7 @@ function updateFrontmatterFields(content: string, patch: ProfileFields & { body?
 }
 
 export function teamosApi(opts: ApiOptions): Plugin {
-	const { teamDir, siblingDir, messagingAdapter, messagingAdapterName, tasksAdapter, scheduleAdapter, chat, logs, dashboards } = opts;
+	const { teamDir, siblingDir, messagingAdapter, messagingAdapterName, tasksAdapter, scheduleAdapter, chat, logs, notes, dashboards } = opts;
 	const siblingPort = opts.siblingPort ?? 3004;
 	const ticketsDir = opts.ticketsDir ?? null;
 	let ticketsAvailable: boolean | null = null;
@@ -1433,6 +1462,20 @@ export function teamosApi(opts: ApiOptions): Plugin {
 								to: num('to'),
 							}),
 						);
+					}
+
+					// ─── Notes to a running agent ────────────────────────────
+					match = path.match(/^\/api\/members\/([^/]+)\/notes$/);
+					if (match && (method === 'GET' || method === 'POST')) {
+						if (!notes) return json(res, { error: 'Notes are not configured on this dashboard.' }, 501);
+						const member = decodeURIComponent(match[1]);
+						await requireMember(member);
+						if (method === 'GET') return json(res, await notes.memberNotes(teamDir, member));
+						const { from, text, runId, wrapUp } = JSON.parse(await readBody(req));
+						// The page says which cycle it was showing; without it a note could reach the next one.
+						if (typeof runId !== 'string' || !runId) return json(res, { error: 'runId is required' }, 400);
+						const sender = await actingAs(req, from);
+						return json(res, await notes.sendNote(teamDir, { member, from: sender, text, runId, wrapUp: wrapUp === true }));
 					}
 
 					match = path.match(/^\/api\/members\/([^/]+)\/inbox$/);

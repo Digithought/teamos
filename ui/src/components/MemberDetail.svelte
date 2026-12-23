@@ -10,6 +10,7 @@ import FyiDigest from './FyiDigest.svelte';
 import Mailbox from './Mailbox.svelte';
 import MemberChat from './MemberChat.svelte';
 import MemberLogs from './MemberLogs.svelte';
+import RunningNote from './RunningNote.svelte';
 import TodoList from './TodoList.svelte';
 
 const { name }: { name: string } = $props();
@@ -280,6 +281,10 @@ async function deleteMember() {
 				<span class="role-tag">{role}</span>
 			{/each}
 		</div>
+	{/if}
+
+	{#if profileMeta.type === 'ai'}
+		{#key name}<RunningNote {name} />{/key}
 	{/if}
 
 	<div class="tabs">

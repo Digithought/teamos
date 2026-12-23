@@ -2,11 +2,13 @@ import { execSync, spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { unlink, writeFile } from 'node:fs/promises';
 import { gitAuthorEnv } from '../git-author.mjs';
+import { taskEnded } from '../notes/store.mjs';
 import { createAuggieAdapter } from './auggie.mjs';
 import { createClaudeAdapter } from './claude.mjs';
 import { createCursorAdapter } from './cursor.mjs';
 
 const IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes with no output → assume hung
+const ANOTHER_TURN_MS = 10 * 1000; // see `finish` in runAgent
 
 /**
  * Force-kill a child process and all its descendants.
@@ -55,6 +57,14 @@ export function agentSupportsResume(agentName) {
 	return RESUMABLE.has(agentName);
 }
 
+/** Adapters whose runs can be sent notes (`options.notes` in runAgent). */
+const TAKES_NOTES = new Set(['claude']);
+
+/** Whether a person can send `agentName` a note while it runs. */
+export function agentTakesNotes(agentName) {
+	return TAKES_NOTES.has(agentName);
+}
+
 /** Get list of available agent names. */
 export function getAvailableAgents() {
 	return Object.keys(agents);
@@ -98,6 +108,8 @@ export function buildMcpEnv(mcpContext) {
  * @param {{ sessionId: string, message: string }} [options.resume] - continue a session instead
  *   of starting a cycle (only for agentSupportsResume agents; `prompt` is still the system prompt)
  * @param {(sessionId: string) => void} [options.onSession] - told the session id once known
+ * @param {{ dir: string }} [options.notes] - the run in notes/store.mjs whose notes the agent gets
+ *   (only for agentTakesNotes agents)
  */
 export async function runAgent(agentName, prompt, cwd, logFile, mcpContext, options = {}) {
 	const adapter = agents[agentName];
@@ -110,11 +122,20 @@ export async function runAgent(agentName, prompt, cwd, logFile, mcpContext, opti
 	await writeFile(instructionFile, prompt, 'utf-8');
 
 	if (options.resume && !agentSupportsResume(agentName)) throw new Error(`Agent ${agentName} cannot resume a session`);
-	const adapterResult = adapter(instructionFile, prompt, { cwd, ...(options.agentOptions ?? {}), resume: options.resume });
+	const adapterResult = adapter(instructionFile, prompt, {
+		cwd,
+		...(options.agentOptions ?? {}),
+		resume: options.resume,
+		notes: Boolean(options.notes),
+	});
 	const logStream = createWriteStream(logFile, { flags: 'a' });
 	const { cmd, args, shellCmd, formatStream } = adapterResult;
 
-	const spawnEnv = { ...buildMcpEnv(mcpContext), ...(options.env ?? {}) };
+	const spawnEnv = {
+		...buildMcpEnv(mcpContext),
+		...(options.env ?? {}),
+		...(options.notes ? { TEAMOS_NOTES_DIR: options.notes.dir } : {}),
+	};
 	const spawnArgs = shellCmd
 		? [shellCmd, [], { cwd, stdio: ['ignore', 'pipe', 'pipe'], shell: true, env: spawnEnv }]
 		: [cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], shell: false, env: spawnEnv }];
@@ -125,6 +146,10 @@ export async function runAgent(agentName, prompt, cwd, logFile, mcpContext, opti
 			let idleTimer = null;
 			let resultExitCode = null;
 			let settled = false;
+			const backgroundAgents = new Set();
+			let agentJustEnded = false;
+			let finishTimer = null;
+			let heldResult = null;
 
 			// A caller that owns the child's lifetime (the dashboard chat pane,
 			// whose client can disconnect mid-turn) aborts instead of waiting out
@@ -139,6 +164,8 @@ export async function runAgent(agentName, prompt, cwd, logFile, mcpContext, opti
 				settled = true;
 				options.signal?.removeEventListener('abort', onAbort);
 				clearTimeout(idleTimer);
+				clearTimeout(finishTimer);
+				if (heldResult) writeOut(heldResult);
 				logStream.end(`\n[runner] Agent exited with code ${code}\n`);
 				logStream.once('finish', () => resolve(code));
 				logStream.once('error', () => resolve(code));
@@ -164,6 +191,29 @@ export async function runAgent(agentName, prompt, cwd, logFile, mcpContext, opti
 				}
 			}
 
+			// While the agent waits for background sub-agents, a hook waits with it for a note
+			// (notes/hook.mjs). That makes Claude Code print its results as soon as the last sub-agent
+			// ends, before the turn in which the agent reads what it returned instead of after. So a
+			// result that comes straight after a sub-agent's end is final only if no turn follows.
+			function finish(text) {
+				if (!agentJustEnded) {
+					if (text) writeOut(text);
+					killTree(child);
+					return;
+				}
+				heldResult = text;
+				clearTimeout(finishTimer);
+				finishTimer = setTimeout(() => killTree(child), ANOTHER_TURN_MS);
+			}
+
+			function anotherTurn() {
+				clearTimeout(finishTimer);
+				finishTimer = null;
+				heldResult = null;
+				resultExitCode = null;
+				resetIdleTimer();
+			}
+
 			function processLine(line) {
 				if (!formatStream) {
 					writeOut(`${line}\n`);
@@ -171,7 +221,18 @@ export async function runAgent(agentName, prompt, cwd, logFile, mcpContext, opti
 				}
 				const result = formatStream(line);
 				if (result.sessionId) options.onSession?.(result.sessionId);
-				if (result.text) writeOut(result.text);
+				if (options.notes) {
+					for (const id of result.backgroundAgents ?? []) backgroundAgents.add(id);
+					if (result.endedTask) {
+						taskEnded(options.notes, result.endedTask);
+						if (backgroundAgents.has(result.endedTask)) agentJustEnded = true;
+					}
+					if (result.turn) {
+						agentJustEnded = false;
+						if (finishTimer) anotherTurn();
+					}
+				}
+				if (result.text && !result.done) writeOut(result.text);
 				if (options.onEvent) {
 					for (const event of result.events ?? []) options.onEvent(event);
 				}
@@ -187,7 +248,7 @@ export async function runAgent(agentName, prompt, cwd, logFile, mcpContext, opti
 					// and every terminal disconnects. taskkill /T /F walks the
 					// descendants and reaps them while the parent PID is still
 					// valid.
-					killTree(child);
+					finish(result.text);
 				}
 			}
 

@@ -1,9 +1,10 @@
 import { appendFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentSupportsResume, runAgent } from './agents/index.mjs';
+import { agentSupportsResume, agentTakesNotes, runAgent } from './agents/index.mjs';
 import { buildCleanupPrompt, leftoversSince, readClaims, snapshotDirty, withoutClaimed } from './leftovers.mjs';
 import { acknowledgeMemos, buildMemosSection } from './memos.mjs';
+import { closeRun, openRun } from './notes/store.mjs';
 import { PRIORITY_ORDER, normalizeVruntimes, pickNextPriority, rotateAfter } from './scheduler.mjs';
 import {
 	buildLogPath,
@@ -396,6 +397,7 @@ async function resolveLeftovers({
 	settings,
 	treeBefore,
 	sessionId,
+	notes,
 }) {
 	try {
 		// Paths a dashboard chat changed during the cycle are the chat's to resolve, not this member's.
@@ -413,6 +415,7 @@ async function resolveLeftovers({
 		const code = await runAgent(opts.agent, prompt, repoRoot, currentLog, mcpContext, {
 			resume: { sessionId, message: buildCleanupPrompt(left) },
 			agentOptions: { model: settings.model, effort: settings.effort },
+			notes,
 		});
 		const afterCleanup = snapshotDirty(repoRoot, teamDir);
 		const still = withoutClaimed(leftoversSince(treeBefore, afterCleanup), await readClaims(teamDir), afterCleanup);
@@ -533,8 +536,16 @@ export async function runCycle({
 				: undefined;
 		const treeBefore = opts.leftoverCheck ? snapshotDirty(repoRoot, teamDir) : null;
 		let sessionId = null;
+		// Lets a person send the member a note while it works (docs/running-notes.md).
+		const notes = agentTakesNotes(opts.agent)
+			? await openRun(teamDir, { member: member.name, priority, logFile: currentLog }).catch((err) => {
+					console.error(`[runner] ${member.name} can't be sent notes this cycle: ${err.message}`);
+					return null;
+				})
+			: null;
 		const exitCode = await runAgent(opts.agent, prompt, repoRoot, currentLog, mcpContext, {
 			agentOptions: { model: settings.model, effort: settings.effort },
+			notes,
 			onSession: (id) => {
 				sessionId ??= id;
 			},
@@ -551,8 +562,10 @@ export async function runCycle({
 				settings,
 				treeBefore,
 				sessionId,
+				notes,
 			});
 		}
+		if (notes) await closeRun(notes);
 
 		if (exitCode !== 0) {
 			failureState.consecutive++;

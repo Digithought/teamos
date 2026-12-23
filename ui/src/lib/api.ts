@@ -24,6 +24,7 @@ import type {
 } from './types.js';
 import type { ComponentSource, DashboardView, OverviewRow } from './dashboards.js';
 import type { LogChunk, LogEntry } from './logs.js';
+import type { MemberNotes, RunningNote } from './notes.js';
 
 type MemoInput = Omit<Memo, 'postedAt'>;
 
@@ -310,6 +311,11 @@ export const api = {
 		delJson<{ persisted: boolean; messageId?: string; wrappingUp?: boolean }>(
 			`/api/chat/sessions/${encodeURIComponent(id)}${persist ? '' : '?persist=0'}`,
 		),
+	/** The cycle a member is in, or was in last if notes were sent to it, and those notes. */
+	notes: (member: string) => get<MemberNotes>(`/api/members/${encodeURIComponent(member)}/notes`),
+	/** `runId` is the cycle the sender was looking at; a 409 says it has ended. */
+	sendNote: (member: string, note: { from: string; text: string; runId: string; wrapUp: boolean }) =>
+		post<RunningNote>(`/api/members/${encodeURIComponent(member)}/notes`, note),
 	/** A member's cycle and chat logs, newest first. */
 	logs: (member: string) => get<LogEntry[]>(`/api/members/${encodeURIComponent(member)}/logs`),
 	/**

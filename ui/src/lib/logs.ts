@@ -5,7 +5,8 @@
  * The text is what `formatClaudeJsonLine` (scripts/lib/agents/claude.mjs)
  * wrote: a header, `[session …]`, `[ASSISTANT]` / `[USER]` blocks,
  * `[TOOL:Name] {json}` lines, `  > result` lines, runs of `.` for thinking
- * heartbeats, `[RESULT DONE | 12.3s | cost $0.12]` and `[runner] …` lines,
+ * heartbeats, `[NOTE] from …` for a person's note to the running agent (its text
+ * indented below), `[RESULT DONE | 12.3s | cost $0.12]` and `[runner] …` lines,
  * plus any stream-json line it didn't recognise, passed through raw.
  */
 
@@ -54,23 +55,25 @@ export type LogBlockKind =
 	| 'thinking'
 	| 'final'
 	| 'runner'
+	| 'note'
 	| 'raw'
 	| 'text';
 
 export interface LogBlock {
 	kind: LogBlockKind;
-	/** Tool name for `tool`, status line for `final`. */
+	/** Tool name for `tool`, status line for `final`, who and when for `note`. */
 	label?: string;
 	text: string;
 	/** Heartbeat count for `thinking`. */
 	count?: number;
-	/** `final` with ERROR, or `runner` reporting a non-zero exit or a kill. */
+	/** `final` with ERROR, `runner` reporting a non-zero exit or a kill, or a `note` not delivered. */
 	bad?: boolean;
 }
 
 const RULE = /^═{8,}$/;
 const DOTS = /^(\.+)(.*)$/;
 const TOOL = /^\[TOOL:([^\]]+)\] ?(.*)$/;
+const NOTE = /^\[NOTE\] (from .*)$/;
 const FINAL = /^\[RESULT (DONE|ERROR)([^\]]*)\]$/;
 
 /** Split log text into styled blocks. Consecutive heartbeat runs fold into one. */
@@ -92,7 +95,7 @@ export function parseLog(text: string, { fromStart }: { fromStart: boolean }): L
 	};
 	const append = (line: string) => {
 		const cur = at.cur;
-		if (cur && ['header', 'assistant', 'user', 'output', 'final', 'text'].includes(cur.kind)) {
+		if (cur && ['header', 'assistant', 'user', 'output', 'final', 'note', 'text'].includes(cur.kind)) {
 			cur.text += cur.text ? `\n${line}` : line;
 		} else if (line.trim() !== '') {
 			push({ kind: 'text', text: line });
@@ -131,6 +134,15 @@ export function parseLog(text: string, { fromStart }: { fromStart: boolean }): L
 		const tool = TOOL.exec(line);
 		if (tool) {
 			push({ kind: 'tool', label: tool[1], text: tool[2] });
+			continue;
+		}
+		const note = NOTE.exec(line);
+		if (note) {
+			push({ kind: 'note', label: note[1], text: '', bad: note[1].includes('not delivered') });
+			continue;
+		}
+		if (at.cur?.kind === 'note' && line.startsWith('    ')) {
+			append(line.slice(4));
 			continue;
 		}
 		const final = FINAL.exec(line);

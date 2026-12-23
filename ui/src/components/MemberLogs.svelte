@@ -218,6 +218,8 @@ function statusText(e: { status: LogChunk['status']; exitCode: number | null }):
 							<div class="b-assistant">{block.text}</div>
 						{:else if block.kind === 'user'}
 							<div class="b-user"><span class="tag">user</span>{block.text}</div>
+						{:else if block.kind === 'note'}
+							<div class="b-user"><span class="tag" class:bad={block.bad}>note {block.label}</span><br />{block.text}</div>
 						{:else if block.kind === 'tool'}
 							<div class="b-tool"><span class="tool-name">{block.label}</span> <span class="tool-input">{block.text}</span></div>
 						{:else if block.kind === 'output'}
@@ -360,6 +362,7 @@ function statusText(e: { status: LogChunk['status']; exitCode: number | null }):
 		margin: 0.5rem 0;
 	}
 	.tag { font-size: 0.65rem; font-weight: 700; text-transform: uppercase; color: var(--human); margin-right: 0.5rem; }
+	.tag.bad { color: var(--danger); }
 	.b-tool { margin-top: 0.35rem; color: var(--text-muted); }
 	.tool-name { color: var(--primary); font-weight: 700; }
 	.tool-input { color: var(--text-muted); }

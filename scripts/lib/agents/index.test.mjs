@@ -3,7 +3,8 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { agentSupportsResume, runAgent } from './index.mjs';
+import { summarizeLog } from '../logs.mjs';
+import { agentSupportsResume, agentTakesNotes, runAgent } from './index.mjs';
 import { createClaudeAdapter, formatClaudeJsonLine } from './claude.mjs';
 
 /**
@@ -144,4 +145,94 @@ test('claude adapter: fresh cycle vs resumed session', () => {
 
 test('init line yields the session id', () => {
 	assert.equal(formatClaudeJsonLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' })).sessionId, 's1');
+});
+
+// ─── Notes to a running agent (notes/) ────────────────────────────────────────
+
+const LINES = {
+	init: { type: 'system', subtype: 'init', session_id: 's' },
+	agents: (...ids) => ({
+		type: 'system',
+		subtype: 'background_tasks_changed',
+		tasks: ids.map((task_id) => ({ task_id, task_type: 'local_agent' })),
+	}),
+	shell: { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'sh', task_type: 'local_bash' }] },
+	ended: (task_id) => ({ type: 'system', subtype: 'task_updated', task_id, patch: { status: 'completed' } }),
+	says: (text) => ({ type: 'assistant', message: { content: [{ type: 'text', text }] } }),
+	result: (result, cost) => ({ type: 'result', is_error: false, result, total_cost_usd: cost, duration_ms: 1000 }),
+};
+
+/** A stub that prints `steps` (a number is a pause in ms), then stays alive as a busy CLI would. */
+const plays = (steps) => `
+	require('node:fs').writeFileSync(process.env.TEAMOS_STUB_OUT, JSON.stringify([process.argv.slice(2), process.env.TEAMOS_NOTES_DIR ?? null]));
+	(async () => {
+		for (const s of ${JSON.stringify(steps)}) {
+			if (typeof s === 'number') await new Promise((r) => setTimeout(r, s));
+			else console.log(JSON.stringify(s));
+		}
+		setTimeout(() => {}, 60000);
+	})();`;
+
+async function playNotes(steps, { notes = true } = {}) {
+	let out;
+	await withStubAgent(plays(steps), async ({ dir, env, logFile }) => {
+		const started = Date.now();
+		const code = await runAgent('claude', 'p', dir, logFile, undefined, { env, quiet: true, notes: notes ? { dir } : undefined });
+		const [argv, notesDir] = JSON.parse(await readFile(env.TEAMOS_STUB_OUT, 'utf-8'));
+		const ended = await readFile(join(dir, 'ended'), 'utf-8').catch(() => '');
+		out = { code, ms: Date.now() - started, log: await readFile(logFile, 'utf-8'), argv, notesDir, dir, ended };
+	});
+	return out;
+}
+
+test('a run that takes notes gets the hooks and its folder; any other run gets neither', async () => {
+	const steps = [LINES.init, LINES.says('hi'), LINES.result('hi', 0.01)];
+	const withNotes = await playNotes(steps);
+	assert.equal(withNotes.notesDir, withNotes.dir);
+	assert.match(withNotes.argv[withNotes.argv.indexOf('--settings') + 1], /notes\/hook\.mjs/);
+	const without = await playNotes(steps, { notes: false });
+	assert.equal(without.notesDir, null);
+	assert.ok(!without.argv.includes('--settings'));
+	assert.equal(agentTakesNotes('claude'), true);
+	assert.equal(agentTakesNotes('cursor'), false);
+});
+
+test("a result printed before the turn that reads a sub-agent's report does not end the run", async () => {
+	const { code, log, ended } = await playNotes([
+		LINES.init,
+		LINES.agents('a1'),
+		LINES.says('waiting'),
+		LINES.ended('a1'),
+		LINES.agents(),
+		LINES.result('waiting', 0.01),
+		100,
+		LINES.init,
+		LINES.says('CLOSING TURN'),
+		LINES.result('CLOSING TURN', 0.02),
+	]);
+	assert.equal(code, 0);
+	assert.equal(ended, 'a1\n');
+	assert.match(log, /\[ASSISTANT\]\nCLOSING TURN/);
+	// The cost is a running total, so only the last one may be logged.
+	assert.equal(summarizeLog(log).costUsd, 0.02);
+});
+
+test('any other result ends the run at once, a shell still running included', async () => {
+	for (const steps of [
+		[LINES.init, LINES.says('x'), LINES.result('x', 0.01)],
+		[LINES.init, LINES.shell, LINES.says('x'), LINES.result('x', 0.01)],
+		[LINES.init, LINES.agents('a1'), LINES.ended('a1'), LINES.says('x'), LINES.result('x', 0.01)],
+	]) {
+		const { code, ms, log } = await playNotes(steps);
+		assert.equal(code, 0);
+		assert.ok(ms < 5000, `took ${ms}ms`);
+		assert.match(log, /\[RESULT DONE/);
+	}
+});
+
+test('a held result still ends the run and is logged when no turn follows', async () => {
+	const { code, ms, log } = await playNotes([LINES.init, LINES.agents('a1'), LINES.ended('a1'), LINES.result('x', 0.01)]);
+	assert.equal(code, 0);
+	assert.ok(ms > 9000 && ms < 20000, `took ${ms}ms`);
+	assert.match(log, /\[RESULT DONE .*\nx\n\n\[runner\] Agent exited with code 0/);
 });

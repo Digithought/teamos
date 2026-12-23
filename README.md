@@ -33,6 +33,7 @@ teamos/
 │   ├── init.mjs                 # Project initialization
 │   ├── migrate.mjs              # Upgrade a team's files by hand (the loop does it at startup)
 │   ├── todo.mjs                 # Task lists from the command line
+│   ├── note.mjs                 # Send a note to a member that is mid-cycle
 │   ├── detach.mjs               # Package removal
 │   └── lib/
 │       ├── util.mjs             # Path helpers, time formatting, stop-file check
@@ -46,6 +47,7 @@ teamos/
 │       ├── migrate.mjs          # Migration runner + team/schema.json
 │       ├── migrations/          # Numbered steps, NNN-name.mjs
 │       ├── logs.mjs             # Read-only log listing/reading for the dashboard's Logs tab
+│       ├── notes/               # Notes to a running agent: store.mjs (files), hook.mjs (Claude Code hook)
 │       ├── memos.mjs            # Memo rendering + per-member seen marks
 │       ├── agents/
 │       │   ├── index.mjs        # Registry + common invocation (spawn, timeout, logging)
@@ -847,6 +849,10 @@ A member's **Chat** tab holds a live conversation with that member. Starting a c
 A chat instance can act on what the conversation decides. Two instances of one member can write at once safely enough: Claude's file tools already reject a write to a file that changed since it was read, which covers `state.md` and `profile.md`, `todo.json` is locked for each change, and the other JSON collections re-read immediately before every additive write. When a cycle of that member finishes mid-chat the pane says so, and the next turn's prompt lists what changed so the member re-reads instead of answering from a stale picture. Ending a chat still files the whole transcript to the member's inbox — as the record, not as a work queue. `teamos/docs/chat.md` has the full design, the residual (semantic) risk, the account configuration, and the failure modes.
 
 Because chat spawns agent processes, the dashboard's binding is now load-bearing: keep the port on a tailnet or behind the auth proxy, never on a public interface. See **Authentication** below and `teamos/docs/auth.md`.
+
+### Notes to a running agent
+
+While a member is in a cycle, its page has a **Send to running agent** box. A note sent there reaches the agent in the middle of that cycle, after its current tool call, and the box shows whether it was delivered. From the host, `node teamos/scripts/note.mjs <Member> "<text>"` does the same. See `teamos/docs/running-notes.md` for when an agent sees a note and who can write one.
 
 ### Logs view
 
