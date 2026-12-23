@@ -56,6 +56,7 @@ Field reference:
 | `recurrence` | no | Recurrence descriptor; absent means one-time |
 | `projectCode` | no | Optional project tag for filtering/grouping |
 | `effort` | no | Effort for the cycle that handles this event when due (`low`…`max`); `null` on update clears it. See README § *Model and effort* |
+| `onTime` | no | `true`: run the owner next once this is due, instead of when their turn comes. See *On-time events* |
 | `systemKey` | no | Identifies a system-injected event (e.g. `daily-checkin`); runner-owned, not settable through `add_event`/`update_event` |
 
 ### Recurrence descriptor
@@ -102,6 +103,7 @@ Returns every event in the caller's schedule, sorted by `time` ascending:
   time,                // next occurrence (for recurring events, the adapter keeps this fresh)
   recurrence?,         // present iff the event recurs
   projectCode?,
+  onTime?,             // true iff marked to run on time
   isDue                // true iff time <= now
 }
 ```
@@ -121,6 +123,7 @@ add_event({
     endDate?: string,
   },
   projectCode?: string,
+  onTime?: boolean,         // run me next once this is due; see On-time events
 }) → { id: string }
 ```
 
@@ -137,6 +140,7 @@ update_event(id: string, patch: {
   time?: string,
   recurrence?: { … } | null,   // null removes recurrence (converts to one-time)
   projectCode?: string,
+  onTime?: boolean,              // false clears the mark
 }) → void
 ```
 
@@ -195,6 +199,16 @@ adapter.hasDueEvents(member, now) → boolean
 ```
 
 For the file adapter this is an O(events)-per-member scan. Future adapters (e.g. Google Calendar) may cache or use server-side filters; the contract only requires a boolean answer.
+
+## On-time Events
+
+A due event is ordinary work: its owner runs when their turn comes, which in a busy pass can be hours later. An event marked `onTime: true` runs its owner next, at `pressing`: within 5 seconds when the main loop is idle, or as soon as the member running now finishes. The rest of that cycle yields and is rescanned after. Nobody is interrupted, so a step that must start at an exact minute still needs slack before it.
+
+- Each occurrence does this once. If the cycle fails, the event is still due and wakes its owner again after 10 minutes.
+- An owner who is already running, in the main loop or a lane, is woken when that cycle ends, if the event fell due after it began.
+- Only the main loop does this. A lane that is free takes a due event in the ordinary way.
+
+Use it where a late start costs something, such as a release window or a measurement tied to a deploy. Every use puts the other members back, so check-ins and reviews don't carry it. It shares its code with the host's wake markers: `scripts/lib/wake.mjs`.
 
 ## System-Injected Events
 

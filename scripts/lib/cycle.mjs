@@ -170,7 +170,8 @@ function formatEventForPrompt(event) {
 	const rec = event.recurrence
 		? ` (${event.recurrence.frequency} ×${event.recurrence.interval}${event.recurrence.endDate ? `, until ${event.recurrence.endDate}` : ''})`
 		: '';
-	parts.push(`- **${event.title || '(untitled)'}** — ${event.time}${rec}  \`(id: ${event.id})\``);
+	const onTime = event.onTime ? ' [on time]' : '';
+	parts.push(`- **${event.title || '(untitled)'}** — ${event.time}${rec}${onTime}  \`(id: ${event.id})\``);
 	if (event.description) parts.push(`    ${event.description.replace(/\n/g, '\n    ')}`);
 	if (event.projectCode) parts.push(`    project: ${event.projectCode}`);
 	if (event.effort) parts.push(`    effort: ${event.effort}`);
@@ -595,11 +596,11 @@ export async function runCycle({
 			stopped = true;
 			break;
 		}
-		// A host wake marker (wake.mjs) is due: yield the rest of this cycle so
-		// the woken member runs next. The pass rescans for the rest afterwards.
+		// Someone is due now (wake.mjs: a host marker or an on-time event): yield
+		// the rest of this cycle so they run next. The pass rescans afterwards.
 		if (wake && memberRuns > 0 && (await wake.pending())) {
 			preempted = true;
-			console.log(`[runner] Wake marker due — yielding after ${memberRuns} of ${membersWithWork.length} member(s).`);
+			console.log(`[runner] Wake due — yielding after ${memberRuns} of ${membersWithWork.length} member(s).`);
 			break;
 		}
 
@@ -732,9 +733,8 @@ export async function runPass({
 			return { cycleCount, totalMemberRuns, stopped: true, timedOut: false, passErrors };
 		}
 
-		// A system member's alert reached someone and the host touched their
-		// wake marker (wake.mjs): run them now, at pressing, outside the fair
-		// scheduler's accounting.
+		// Someone has a machine alert or an on-time event waiting (wake.mjs): run
+		// them now, at pressing, outside the fair scheduler's accounting.
 		const woken = wake ? await wake.take() : [];
 		if (woken.length > 0) {
 			cycleCount++;

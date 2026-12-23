@@ -94,6 +94,7 @@ async function reloadTodos() {
 let newEventTitle = $state('');
 let newEventTime = $state('');
 let newEventEffort = $state<Effort | ''>('');
+let newEventOnTime = $state(false);
 
 async function addEvent() {
 	if (!newEventTime || !detail) return;
@@ -102,8 +103,10 @@ async function addEvent() {
 		title,
 		time: new Date(newEventTime).toISOString(),
 		effort: newEventEffort || undefined,
+		onTime: newEventOnTime || undefined,
 	});
 	newEventEffort = '';
+	newEventOnTime = false;
 	const fresh = await api.schedule(name);
 	detail.schedule.events = fresh.events as typeof detail.schedule.events;
 	newEventTitle = '';
@@ -348,6 +351,7 @@ async function deleteMember() {
 						<option value={level}>effort: {level}</option>
 					{/each}
 				</select>
+				<label class="add-check" title="Once due, run this member next instead of when their turn comes"><input type="checkbox" bind:checked={newEventOnTime} /> on time</label>
 				<button class="add-btn" onclick={addEvent}>Add</button>
 			</div>
 			{#if detail.schedule.events.length === 0}
@@ -358,6 +362,9 @@ async function deleteMember() {
 						<span class="event-time">{new Date(event.time).toLocaleString()}</span>
 						{#if event.title}
 							<span class="event-title">{event.title}</span>
+						{/if}
+						{#if event.onTime}
+							<span class="project-badge" title="Runs this member next once it is due">on time</span>
 						{/if}
 						{#if event.effort}
 							<span class="project-badge" title="Effort for the cycle that handles this">effort: {event.effort}</span>
@@ -661,6 +668,7 @@ async function deleteMember() {
 		color: var(--text);
 	}
 	.add-input:focus { outline: none; border-color: var(--primary); }
+	.add-check { display: flex; align-items: center; gap: 0.25rem; font-size: 0.875rem; color: var(--text-muted); }
 	.add-select {
 		padding: 0.5rem 0.75rem;
 		border: 1px solid var(--border);

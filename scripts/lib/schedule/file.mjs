@@ -93,6 +93,14 @@ export function nextOccurrence(base, recurrence, after) {
 	return new Date(baseDate.getTime() + interval * 24 * 60 * 60 * 1000);
 }
 
+/** `onTime` as supplied: absent → undefined, null → false; anything but a boolean throws. */
+function onTimeFlag(value, where) {
+	if (value === undefined) return undefined;
+	if (value === null) return false;
+	if (typeof value !== 'boolean') throw new Error(`${where}: onTime must be true or false`);
+	return value;
+}
+
 export class FileScheduleAdapter {
 	constructor(teamDir) {
 		this.teamDir = teamDir;
@@ -193,6 +201,7 @@ export class FileScheduleAdapter {
 				normalized.projectCode = entry.projectCode;
 			}
 			if (isEffort(entry.effort)) normalized.effort = entry.effort;
+			if (entry.onTime === true) normalized.onTime = true;
 			events.push(normalized);
 		}
 		return { events, mutated };
@@ -222,6 +231,7 @@ export class FileScheduleAdapter {
 			);
 		}
 		const effort = optionalEffort(input.effort, 'add_event');
+		const onTime = onTimeFlag(input.onTime, 'add_event');
 
 		const event = {
 			id: makeEventId(),
@@ -236,6 +246,7 @@ export class FileScheduleAdapter {
 			event.projectCode = input.projectCode;
 		}
 		if (effort) event.effort = effort;
+		if (onTime) event.onTime = true;
 		// Internal only — the MCP `add_event` tool handler never forwards this
 		// field from agent-supplied args, so only trusted callers (the
 		// runner's system-event injectors) can set it.
@@ -296,6 +307,8 @@ export class FileScheduleAdapter {
 				else next.projectCode = String(patch.projectCode);
 			}
 			patchEffort(next, patch.effort, 'update_event');
+			const onTime = onTimeFlag(patch.onTime, 'update_event');
+			if (onTime !== undefined) next.onTime = onTime || undefined;
 
 			events[idx] = next;
 			await this._writeEvents(member, events);

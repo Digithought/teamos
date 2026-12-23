@@ -249,6 +249,7 @@ export const api = {
 			recurrence?: { frequency: string; interval: number; endDate?: string };
 			projectCode?: string;
 			effort?: Effort;
+			onTime?: boolean;
 		},
 	) => post<{ id: string }>(`/api/members/${encodeURIComponent(name)}/schedule`, input),
 	updateEvent: (
@@ -261,6 +262,7 @@ export const api = {
 			recurrence?: { frequency: string; interval: number; endDate?: string } | null;
 			projectCode?: string;
 			effort?: Effort | null;
+			onTime?: boolean;
 		},
 	) => patch(`/api/members/${encodeURIComponent(name)}/schedule/${encodeURIComponent(id)}`, patchBody),
 	removeEvent: (name: string, id: string) =>

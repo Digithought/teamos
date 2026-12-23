@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { FileMessagingAdapter } from './messaging/file.mjs';
+import { FileScheduleAdapter } from './schedule/file.mjs';
 import { idleWait } from './state.mjs';
 import { createWake, WAKE_MIN_GAP_MS } from './wake.mjs';
 
@@ -126,5 +127,84 @@ test('an idle runner starts the next pass when a wake falls due, without waiting
 		const reason = await idleWait(60_000, t.teamDir, t.agents, {}, {}, async () => [], null, {}, wake);
 		assert.equal(reason, 'wake');
 		assert.ok(Date.now() - started < 1000);
+	});
+});
+
+// ── On-time events ──
+
+const DUE = '2026-12-15T12:00:00.000Z';
+const at = (iso) => Date.parse(iso);
+
+async function withSchedule(fn) {
+	await withTeam(async (t) => {
+		const clock = { now: at(DUE) };
+		const schedule = new FileScheduleAdapter(t.teamDir);
+		const { wake } = make(t, { wakeDir: undefined, schedule, now: () => clock.now });
+		await fn({ ...t, schedule, wake, clock, woken: async () => (await wake.take()).map((m) => m.name) });
+	});
+}
+
+test('an on-time event wakes its owner once it is due; an ordinary one does not', async () => {
+	await withSchedule(async ({ schedule, wake, clock, woken }) => {
+		await schedule.addEvent('Bo', { title: 'Check-in', time: DUE });
+		await schedule.addEvent('Cy', { title: 'Release', time: DUE, onTime: true });
+		clock.now -= 1;
+		assert.equal(await wake.pending(), false, 'not due yet');
+		clock.now += 1;
+		assert.equal(await wake.pending(), true);
+		assert.deepEqual(await woken(), ['Cy']);
+		assert.deepEqual(await woken(), [], 'once');
+	});
+});
+
+test('after a failed cycle an on-time event wakes its owner again when the gap has passed; after a good one it is gone', async () => {
+	await withSchedule(async ({ schedule, clock, woken }) => {
+		await schedule.addEvent('Cy', { title: 'Release', time: DUE, onTime: true });
+		assert.deepEqual(await woken(), ['Cy']);
+		clock.now += WAKE_MIN_GAP_MS - 1;
+		assert.deepEqual(await woken(), []);
+		clock.now += 1;
+		assert.deepEqual(await woken(), ['Cy']);
+		await schedule.acknowledgeDue('Cy', new Date(clock.now));
+		clock.now += WAKE_MIN_GAP_MS;
+		assert.deepEqual(await woken(), []);
+	});
+});
+
+test('an on-time event that falls due right after another woke its owner does not wait out the gap', async () => {
+	await withSchedule(async ({ schedule, clock, woken }) => {
+		await schedule.addEvent('Cy', { title: 'Cut', time: DUE, onTime: true });
+		await schedule.addEvent('Cy', { title: 'Verify', time: '2026-12-15T12:01:00.000Z', onTime: true });
+		assert.deepEqual(await woken(), ['Cy']);
+		await schedule.acknowledgeDue('Cy', new Date(clock.now));
+		clock.now += 60_000;
+		assert.deepEqual(await woken(), ['Cy']);
+	});
+});
+
+test('an on-time event of a member running in a lane waits for them', async () => {
+	await withTeam(async (t) => {
+		const schedule = new FileScheduleAdapter(t.teamDir);
+		await schedule.addEvent('Cy', { title: 'Release', time: DUE, onTime: true });
+		let busy = true;
+		const { wake } = make(t, { wakeDir: undefined, schedule, isBusy: async () => busy });
+		assert.deepEqual(await wake.take(), []);
+		busy = false;
+		assert.deepEqual((await wake.take()).map((m) => m.name), ['Cy']);
+	});
+});
+
+test('alerts go before on-time events, events go longest due first, and a member with both runs once', async () => {
+	await withTeam(async (t) => {
+		const members = [...t.agents, { name: 'Di' }];
+		const schedule = new FileScheduleAdapter(t.teamDir);
+		await schedule.addEvent('Cy', { title: 'Later', time: '2026-12-15T12:05:00.000Z', onTime: true });
+		await schedule.addEvent('Di', { title: 'Sooner', time: DUE, onTime: true });
+		await schedule.addEvent('Bo', { title: 'Soonest', time: '2026-12-15T11:00:00.000Z', onTime: true });
+		await hostDeliver(t.teamDir, 'Monitor', 'Bo');
+		await touch(t.wakeDir, 'Bo');
+		const { wake } = make(t, { agents: members, members, schedule });
+		assert.deepEqual((await wake.take()).map((m) => m.name), ['Bo', 'Di', 'Cy']);
+		assert.deepEqual(await wake.take(), []);
 	});
 });

@@ -327,7 +327,9 @@ In loop mode the runner:
 
 The scheduler tracks a virtual runtime (vruntime) for each priority. Each pass, it picks the priority with the lowest vruntime that has work. After running a cycle, vruntime advances by `1 / weight` — so higher-weight priorities advance slower and accumulate more cycles over time. A deficit cap prevents a newly-active priority from monopolizing cycles to "catch up" after a long idle period. Override weights with `--weight <priority>:<n>` (repeatable).
 
-**Wake markers** — A message from a system member (a machine sender such as `Monitor`, `type: "system"` in `members.json`; see `teamos/docs/messages.md`) can run its recipient at once instead of waiting its turn. After delivering one, the host touches `$TEAMOS_WAKE_DIR/<Member>`. A marker newer than the last one the runner took, for a member whose inbox holds a message from a system member, runs that member next at `pressing`: within 5 seconds when idle, or as soon as the member running now finishes (the rest of that cycle yields and is rescanned after). A marker for any other mail is used up and logged, and a member woken in the last 10 minutes waits for its normal turn. The runner never writes to the wake dir (the last mtime taken is kept in `scheduler-state.json`), so mount it read-only into the runner's environment and only the host can create markers. With `TEAMOS_WAKE_DIR` unset the fast path is off. See `scripts/lib/wake.mjs`.
+**Wake markers** — A message from a system member (a machine sender such as `Monitor`, `type: "system"` in `members.json`; see `teamos/docs/messages.md`) can run its recipient at once instead of waiting its turn. After delivering one, the host touches `$TEAMOS_WAKE_DIR/<Member>`. A marker newer than the last one the runner took, for a member whose inbox holds a message from a system member, runs that member next at `pressing`: within 5 seconds when idle, or as soon as the member running now finishes (the rest of that cycle yields and is rescanned after). A marker for any other mail is used up and logged, and a member woken in the last 10 minutes waits for its normal turn. The runner never writes to the wake dir (the last mtime taken is kept in `scheduler-state.json`), so mount it read-only into the runner's environment and only the host can create markers. With `TEAMOS_WAKE_DIR` unset there are no markers. See `scripts/lib/wake.mjs`.
+
+**On-time events** — A schedule event its owner marked `onTime` takes the same path once it is due: the owner runs next, instead of after everyone ahead of them. See `teamos/docs/schedule.md` § *On-time Events*.
 
 **Cadence** — Each priority has a minimum cooldown between serves, matching its urgency tempo:
 
@@ -387,10 +389,10 @@ node ~/lanes/think/teamos/scripts/run.mjs --lane think --members Ann,Bo --lane-p
 
 - `--members` is who the lane may run. The main loop still runs them too, whenever they are free: each cycle claims its member (`team/.logs/locks/run-<Member>.lock`), and a runner skips a member who is claimed. A claim whose runner died is free again at once, or within a minute after a container restart, and the dead runner's agent is ended first if it is still going.
 - `--lane-prompt` is text added to every prompt in the lane, such as "no builds or test suites here".
-- The main loop alone does the upkeep: clerk, housekeeping, migrations, recurring events, commit scans, watch probes, wake markers and sync. A lane never commits for its members (`--no-commit`), and keeps its scheduling in `scheduler-state.<lane>.json`. So with the main loop stopped, a lane's members get no new trigger or watch matches.
+- The main loop alone does the upkeep: clerk, housekeeping, migrations, recurring events, commit scans, watch probes, wake markers, on-time events and sync. A lane never commits for its members (`--no-commit`), and keeps its scheduling in `scheduler-state.<lane>.json`. So with the main loop stopped, a lane's members get no new trigger or watch matches.
 - Cadences count per runner. A new lane waits a full `--cadence` before its first `today` work, unless you set it lower.
 - `team/.stop` and `team/.pause` apply to lanes too; `team/.logs/<lane>.stop` stops one lane.
-- A member who is running in a lane isn't woken by a marker until that cycle ends.
+- A member who is running in a lane isn't woken by a marker or an on-time event until that cycle ends.
 
 See `scripts/lib/lane.mjs` and `scripts/lib/claims.mjs`.
 

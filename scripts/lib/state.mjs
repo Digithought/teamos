@@ -66,8 +66,8 @@ export async function saveSchedulerState(logsDir, state, lane = null) {
  *   probes are polled each idle tick (the adapter throttles itself) so a
  *   host-side condition can pull the next pass forward instead of waiting out
  *   the interval
- * @param {Object} [wake] - host wake markers (see wake.mjs); when set, they
- *   are checked every WAKE_POLL_MS and a due one ends the wait with 'wake'
+ * @param {Object} [wake] - who runs next out of turn (see wake.mjs); when set,
+ *   it is checked every WAKE_POLL_MS and someone due ends the wait with 'wake'
  * @param {string} [runner] - this runner's name, for its stop file (claims.mjs)
  */
 export async function idleWait(
@@ -124,7 +124,7 @@ export async function idleWait(
 	return 'interval';
 }
 
-/** Sleep `ms`, checking host wake markers every WAKE_POLL_MS. True if one fell due (and not paused). */
+/** Sleep `ms`, checking `wake` every WAKE_POLL_MS. True if someone fell due (and not paused). */
 async function sleepUnlessWoken(ms, teamDir, wake) {
 	const end = Date.now() + ms;
 	for (;;) {

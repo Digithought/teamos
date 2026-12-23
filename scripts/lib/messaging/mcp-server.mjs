@@ -573,6 +573,11 @@ const BASE_TOOLS = [
 				},
 				projectCode: { type: 'string', description: 'Optional project tag for filtering/grouping' },
 				effort: EFFORT_PROP,
+				onTime: {
+					type: 'boolean',
+					description:
+						'Run you next once this is due, ahead of every member waiting, instead of when your turn comes (which can be hours later). Only for a step a late start would spoil: a release window, a measurement tied to a deploy. Leave it out otherwise: each use puts everyone else back.',
+				},
 			},
 			required: ['title', 'time'],
 		},
@@ -605,6 +610,7 @@ const BASE_TOOLS = [
 				},
 				projectCode: { type: 'string' },
 				effort: EFFORT_PATCH_PROP,
+				onTime: { type: 'boolean', description: 'Mark the event to run on time (see add_event), or false to clear the mark.' },
 			},
 			required: ['id'],
 		},
@@ -968,7 +974,7 @@ async function handleToolCall(name, args) {
 			return textResult(await schedule.listEvents(resolveMember(args)));
 
 		case 'add_event': {
-			const { title, time, description, recurrence, projectCode, effort } = args;
+			const { title, time, description, recurrence, projectCode, effort, onTime } = args;
 			const { id } = await schedule.addEvent(resolveMember(args), {
 				title,
 				time,
@@ -976,6 +982,7 @@ async function handleToolCall(name, args) {
 				recurrence,
 				projectCode,
 				effort,
+				onTime,
 			});
 			return textResult({ id });
 		}

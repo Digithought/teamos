@@ -158,6 +158,7 @@ interface ScheduleEvent {
 	recurrence?: { frequency: 'daily' | 'weekly' | 'monthly'; interval: number; endDate?: string };
 	projectCode?: string;
 	effort?: string;
+	onTime?: boolean;
 	isDue?: boolean;
 }
 
@@ -172,6 +173,7 @@ interface ScheduleAdapter {
 			recurrence?: { frequency: string; interval: number; endDate?: string };
 			projectCode?: string;
 			effort?: string;
+			onTime?: boolean;
 		},
 	): Promise<{ id: string }>;
 	updateEvent(
@@ -184,6 +186,7 @@ interface ScheduleAdapter {
 			recurrence?: { frequency: string; interval: number; endDate?: string } | null;
 			projectCode?: string;
 			effort?: string | null;
+			onTime?: boolean;
 		},
 	): Promise<void>;
 	removeEvent(member: string, id: string): Promise<void>;

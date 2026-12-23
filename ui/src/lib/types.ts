@@ -285,6 +285,8 @@ export interface ScheduleEvent {
 	recurrence?: { frequency: 'daily' | 'weekly' | 'monthly'; interval: number; endDate?: string };
 	projectCode?: string;
 	effort?: Effort;
+	/** Runs its owner next once due (docs/schedule.md § On-time Events). */
+	onTime?: boolean;
 	isDue?: boolean;
 	systemKey?: string;
 }

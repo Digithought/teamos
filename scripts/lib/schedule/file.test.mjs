@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { callTool } from '../messaging/call-tool.testutil.mjs';
 import { FileScheduleAdapter } from './file.mjs';
 
 async function withAdapter(fn) {
@@ -69,5 +70,34 @@ test('an unrelated event never matches a systemKey', async () => {
 	await withAdapter(async (adapter) => {
 		await adapter.addEvent('dana', { title: 'Team sync', time: '2026-04-15T09:00:00.000Z' });
 		assert.equal(await adapter.hasEventWithSystemKey('dana', 'daily-checkin'), false);
+	});
+});
+
+test('onTime is stored only when true, survives a recurrence, and update_event clears it', async () => {
+	await withAdapter(async (adapter) => {
+		const time = '2026-04-15T09:00:00.000Z';
+		const { id } = await adapter.addEvent('dan', { title: 'Cut', time, recurrence: { frequency: 'daily', interval: 1 }, onTime: true });
+		await adapter.addEvent('dan', { title: 'Plain', time, onTime: false });
+		await adapter.acknowledgeDue('dan', new Date(time));
+		let [event] = await adapter.listEvents('dan');
+		assert.deepEqual([event.time, event.onTime], ['2026-04-16T09:00:00.000Z', true]);
+		await adapter.updateEvent('dan', id, { title: 'Renamed' });
+		[event] = await adapter.listEvents('dan');
+		assert.equal(event.onTime, true, 'a patch that leaves it out leaves it');
+		await adapter.updateEvent('dan', id, { onTime: false });
+		[event] = await adapter.listEvents('dan');
+		assert.equal('onTime' in event, false);
+		await assert.rejects(adapter.updateEvent('dan', id, { onTime: 'yes' }), /true or false/);
+	});
+});
+
+test('the add_event tool passes onTime through', async () => {
+	await withAdapter(async (adapter) => {
+		await callTool(adapter.teamDir, { TEAMOS_MEMBER_NAME: 'eve' }, 'add_event', {
+			title: 'Cut',
+			time: '2026-04-15T09:00:00.000Z',
+			onTime: true,
+		});
+		assert.equal((await adapter.listEvents('eve'))[0]?.onTime, true);
 	});
 });

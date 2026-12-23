@@ -91,9 +91,11 @@ Your due and upcoming events are already listed in the cycle prompt under "Due E
 
 **Tools:**
 - `list_events()` — Fetch every event on your schedule (sorted by time, each tagged with `isDue`). The cycle prompt already includes due and upcoming events; call this for a fresh view after mutations.
-- `add_event({ title, time, description?, recurrence?, projectCode? })` — Create a new event. For recurring events, `time` is the first occurrence. `recurrence` is `{ frequency: "daily"|"weekly"|"monthly", interval: <positive int>, endDate?: <ISO-8601> }`. Returns `{ id }`.
-- `update_event(id, patch)` — Partial update of `title`, `description`, `time`, `recurrence`, or `projectCode`. Setting `recurrence: null` converts a recurring event into a one-time event at its current `time`.
+- `add_event({ title, time, description?, recurrence?, projectCode?, onTime? })` — Create a new event. For recurring events, `time` is the first occurrence. `recurrence` is `{ frequency: "daily"|"weekly"|"monthly", interval: <positive int>, endDate?: <ISO-8601> }`. Returns `{ id }`.
+- `update_event(id, patch)` — Partial update of `title`, `description`, `time`, `recurrence`, `projectCode`, or `onTime`. Setting `recurrence: null` converts a recurring event into a one-time event at its current `time`.
 - `remove_event(id)` — Delete an event entirely (cancels all future occurrences of a recurring event). Use this only for real cancellations — for fired one-time events the runner already removes them.
+
+**`onTime: true` is for a step that a late start would spoil.** A due event normally waits for your turn, which can be hours later. Marked `onTime`, it runs you next, as soon as the member running then finishes. Use it for a release window or a measurement tied to a deploy, never for a check-in or a review: every use puts everyone else back.
 
 **Do not advance recurrence yourself.** After a successful cycle the runner automatically advances each due recurring event's `time` to its next occurrence and removes due one-time events. You'll just see the recurring event reappear with a future time next cycle, and the one-time event gone. Never call `update_event` to bump a `time` forward on a recurring event — it breaks the contract.
 

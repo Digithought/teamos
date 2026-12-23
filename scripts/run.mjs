@@ -557,7 +557,7 @@ async function main() {
 	const budgetStr = Object.entries(opts.budgets)
 		.map(([p, n]) => `${p}:${n}`)
 		.join(', ');
-	const wakeDir = opts.lane ? null : process.env.TEAMOS_WAKE_DIR; // the main loop's
+	const wakeDir = opts.lane ? null : process.env.TEAMOS_WAKE_DIR;
 	const banner = [
 		'═'.repeat(72),
 		`  teamos (${version})${opts.loop ? ' [loop mode]' : ' [single pass]'}${opts.lane ? ` [lane ${opts.lane.name}]` : ''}`,
@@ -586,15 +586,18 @@ async function main() {
 	}
 	opts.runner = runner.name;
 	const schedulerState = await loadSchedulerState(logsDir, opts.lane?.name);
-	// Host wake markers for system members' alerts (wake.mjs); off unless TEAMOS_WAKE_DIR is set.
-	const wake = createWake({
-		wakeDir,
-		teamDir,
-		members,
-		messaging: adapters.messaging,
-		isBusy: (name) => busyWith(teamDir, name),
-		consumed: schedulerState.wakeConsumed,
-	});
+	// Who runs next out of turn: machine alerts and on-time events (wake.mjs). The main loop's.
+	const wake = opts.lane
+		? null
+		: createWake({
+				wakeDir,
+				teamDir,
+				members,
+				messaging: adapters.messaging,
+				schedule: adapters.schedule,
+				isBusy: (name) => busyWith(teamDir, name),
+				consumed: schedulerState.wakeConsumed,
+			});
 
 	// Initialize sync adapter (one-time setup)
 	if (syncAdapter) {
@@ -694,7 +697,7 @@ async function main() {
 					console.log('[runner] New work detected — starting next pass early.');
 				}
 				if (reason === 'wake') {
-					console.log('[runner] Wake marker — starting next pass now.');
+					console.log('[runner] Wake due — starting next pass now.');
 				}
 			} else {
 				console.log(`[runner] Pass took ${Math.round(elapsed / 60000)}min (overran interval) — starting next pass.`);
