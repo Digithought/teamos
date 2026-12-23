@@ -36,14 +36,16 @@ teamos/
 │   ├── note.mjs                 # Send a note to a member that is mid-cycle
 │   ├── detach.mjs               # Package removal
 │   └── lib/
-│       ├── util.mjs             # Path helpers, time formatting, stop-file check
+│       ├── util.mjs             # Path helpers, time formatting
 │       ├── scheduler.mjs        # Vruntime fair scheduler, weights, cadences
 │       ├── state.mjs            # Scheduler state persistence (load/save/idle)
 │       ├── config.mjs           # Config file loader + env var resolver
 │       ├── work-detection.mjs   # Member loading, work scanning, system-event injection
 │       ├── cycle.mjs            # Cycle/pass execution, prompt building
 │       ├── maintenance.mjs      # Housekeeping, clerk invocation, efficiency
-│       ├── lock.mjs             # Cross-process lock files
+│       ├── lock.mjs             # Cross-process locks, and changing shared JSON files
+│       ├── claims.mjs           # Which runner has which member; stop and pause
+│       ├── lane.mjs             # Lanes: runners beside the main loop
 │       ├── migrate.mjs          # Migration runner + team/schema.json
 │       ├── migrations/          # Numbered steps, NNN-name.mjs
 │       ├── logs.mjs             # Read-only log listing/reading for the dashboard's Logs tab
@@ -262,6 +264,9 @@ node teamos/scripts/run.mjs --no-commit
 | `--weight <pri:n>` | `pressing:8, today:4, thisWeek:2, later:1` | Priority weight for fair scheduling (repeatable) |
 | `--cadence <pri:dur>` | `pressing:0h, today:4h, thisWeek:1d, later:3d` | Min time between serving a priority (repeatable) |
 | `--budget <pri:n>` | — | Optional max member cycles at a priority per pass (repeatable) |
+| `--lane <name>` | — | Run as a lane beside the main loop (see **Lanes**); needs `--members` |
+| `--members <a,b>` | — | Who the lane may run |
+| `--lane-prompt <file>` | — | Text added to every prompt in the lane |
 | `--dry-run` | — | List members with work, don't invoke agent |
 
 ### Member identity and leftovers
@@ -270,7 +275,7 @@ Each cycle's commits are authored as `<Member> (teamos)`; the committer stays wh
 runner. Set `TEAMOS_GIT_AUTHOR_EMAIL` (e.g. `{member}@example.com`, lowercased name) for
 per-member addresses; unset, the runner's own email is kept.
 
-Members share one checkout, and a cycle ends when the agent stops — background jobs and plans to
+Members share one checkout (each lane has its own), and a cycle ends when the agent stops — background jobs and plans to
 "finish next cycle" don't survive it. With the leftover check on, the runner snapshots the working
 tree (outside `team/`) before each cycle; if a clean cycle added or changed anything uncommitted,
 it resumes that member's session once with the list and asks it to commit, stash or revert each
@@ -353,6 +358,8 @@ touch team/.stop
 
 The runner checks for this file before each cycle, between each member, and during idle waits. When found, it commits any completed work, removes the stop file, and exits. In loop mode, this exits the outer loop as well.
 
+It stops every runner on this `team/`: the first to see the file passes the request to the others before removing it. To stop one, touch its own file instead: `team/.logs/main.stop` for the main loop, `team/.logs/<lane>.stop` for a lane.
+
 ### Pausing the Runner
 
 Create `team/.pause` to halt the runner without exiting — useful when you need to do manual git work on a deployed pod (where `.stop` would let the container exit and the platform shut the machine down).
@@ -362,7 +369,30 @@ touch team/.pause      # runner parks at next checkpoint, process stays alive
 rm team/.pause         # resume
 ```
 
-Pause is checked at the same three points as stop (before each cycle, between members, during idle waits). Unlike `.stop`, the runner does not delete the file — you remove it yourself to resume. If both files exist, `.stop` wins.
+Pause is checked at the same three points as stop (before each cycle, between members, during idle waits). Unlike `.stop`, the runner does not delete the file — you remove it yourself to resume. If both files exist, `.stop` wins. A pause holds every runner.
+
+### Lanes
+
+The loop runs one member at a time. A lane is a second runner beside it, on the same `team/`, so several members can work at once; start one per extra member you want running.
+
+A lane runs from its **own checkout** of the host project, so two members never edit the same working tree. In it, `team` is a symbolic link to the main checkout's `team/`, which must not be tracked by git there. Its `teamos/` must be the same version as the main one's.
+
+```bash
+git clone <host-project> ~/lanes/think && cd ~/lanes/think
+git submodule update --init teamos
+ln -s /path/to/main/checkout/team team
+node ~/lanes/think/teamos/scripts/run.mjs --lane think --members Ann,Bo --lane-prompt ~/lanes/think.md --dry-run
+node ~/lanes/think/teamos/scripts/run.mjs --lane think --members Ann,Bo --lane-prompt ~/lanes/think.md
+```
+
+- `--members` is who the lane may run. The main loop still runs them too, whenever they are free: each cycle claims its member (`team/.logs/locks/run-<Member>.lock`), and a runner skips a member who is claimed. A claim whose runner died is free again at once, or within a minute after a container restart, and the dead runner's agent is ended first if it is still going.
+- `--lane-prompt` is text added to every prompt in the lane, such as "no builds or test suites here".
+- The main loop alone does the upkeep: clerk, housekeeping, migrations, recurring events, commit scans, watch probes, wake markers and sync. A lane never commits for its members (`--no-commit`), and keeps its scheduling in `scheduler-state.<lane>.json`. So with the main loop stopped, a lane's members get no new trigger or watch matches.
+- Cadences count per runner. A new lane waits a full `--cadence` before its first `today` work, unless you set it lower.
+- `team/.stop` and `team/.pause` apply to lanes too; `team/.logs/<lane>.stop` stops one lane.
+- A member who is running in a lane isn't woken by a marker until that cycle ends.
+
+See `scripts/lib/lane.mjs` and `scripts/lib/claims.mjs`.
 
 ### Daily Check-in
 
@@ -846,7 +876,7 @@ Live data comes from feeds: scripts the member wrote, run by the dashboard's ser
 
 A member's **Chat** tab holds a live conversation with that member. Starting a chat spawns a fresh agent with the same context and the same tools a cycle gets — profile, state, todos, schedule, inbox, MCP servers — minus the "do a unit of work now" framing. It does **not** attach to a running cycle, and it does not defer one: scheduled cycles keep their cadence while a chat is open, and the pane's mid-cycle banner is informational, not a wait.
 
-A chat instance can act on what the conversation decides. Two instances of one member can write at once safely enough: Claude's file tools already reject a write to a file that changed since it was read, which covers `state.md` and `profile.md`, `todo.json` is locked for each change, and the other JSON collections re-read immediately before every additive write. When a cycle of that member finishes mid-chat the pane says so, and the next turn's prompt lists what changed so the member re-reads instead of answering from a stale picture. Ending a chat still files the whole transcript to the member's inbox — as the record, not as a work queue. `teamos/docs/chat.md` has the full design, the residual (semantic) risk, the account configuration, and the failure modes.
+A chat instance can act on what the conversation decides. Two instances of one member can write at once safely enough: Claude's file tools already reject a write to a file that changed since it was read, which covers `state.md` and `profile.md`, and every change to the JSON files made through the tools or the dashboard holds a lock. When a cycle of that member finishes mid-chat the pane says so, and the next turn's prompt lists what changed so the member re-reads instead of answering from a stale picture. Ending a chat still files the whole transcript to the member's inbox — as the record, not as a work queue. `teamos/docs/chat.md` has the full design, the residual (semantic) risk, the account configuration, and the failure modes.
 
 Because chat spawns agent processes, the dashboard's binding is now load-bearing: keep the port on a tailnet or behind the auth proxy, never on a public interface. See **Authentication** below and `teamos/docs/auth.md`.
 

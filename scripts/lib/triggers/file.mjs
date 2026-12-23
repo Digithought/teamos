@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { isEffort, optionalEffort, patchEffort } from '../effort.mjs';
 import { isMemberAuthor } from '../git-author.mjs';
+import { lockState, replaceFile } from '../lock.mjs';
 import { PRIORITY_ORDER } from '../scheduler.mjs';
 
 /**
@@ -186,9 +187,16 @@ function computeMatches(commits, items, member, matchedAt) {
 }
 
 export class FileTriggersAdapter {
-	constructor(teamDir, repoRoot) {
+	/**
+	 * `scan: false` reads the ledger without scanning for new commits. The
+	 * ledger has one cursor per member, so only one checkout may move it: a
+	 * lane's HEAD can be behind the main one's, and moving the cursor back
+	 * would fire commits the member has already cleared.
+	 */
+	constructor(teamDir, repoRoot, { scan = true } = {}) {
 		this.teamDir = teamDir;
 		this.repoRoot = repoRoot;
+		this.scan = scan;
 		// Per-member memo of the HEAD we've already scanned up to this pass.
 		// Avoids running `git log` 4× per priority × N members inside a single
 		// pass — the ledger itself (not this cache) is what makes a match durable.
@@ -221,7 +229,7 @@ export class FileTriggersAdapter {
 	async _writeItems(member, items) {
 		const path = this._path(member);
 		await mkdir(dirname(path), { recursive: true });
-		await writeFile(path, `${JSON.stringify({ items: items ?? [] }, null, '\t')}\n`, 'utf-8');
+		await replaceFile(path, `${JSON.stringify({ items: items ?? [] }, null, '\t')}\n`);
 	}
 
 	async _readLedgerRaw(member) {
@@ -241,10 +249,33 @@ export class FileTriggersAdapter {
 		const path = this._ledgerPath(member);
 		await mkdir(dirname(path), { recursive: true });
 		const body = { cursor: ledger.cursor ?? null, matches: ledger.matches ?? [] };
-		await writeFile(path, `${JSON.stringify(body, null, '\t')}\n`, 'utf-8');
+		await replaceFile(path, `${JSON.stringify(body, null, '\t')}\n`);
 	}
 
+	/**
+	 * Run `fn` holding the member's trigger lock, which covers both files. Every
+	 * change reads, edits and writes inside one; inside, load with `_loadLocked`.
+	 */
+	_change(member, fn) {
+		return lockState(this.teamDir, `triggers-${member}`, fn);
+	}
+
+	/** `{ items, ledger }` in canonical form, rewriting whichever file wasn't. */
 	async _loadNormalized(member) {
+		const { items, ledger, itemsMutated, ledgerMutated } = await this._normalize(member);
+		return itemsMutated || ledgerMutated ? this._change(member, () => this._loadLocked(member)) : { items, ledger };
+	}
+
+	/** The same from inside `_change`. */
+	async _loadLocked(member) {
+		const { items, ledger, itemsMutated, ledgerMutated } = await this._normalize(member);
+		// Ledger first: a legacy triggers.json still holds the cursor until it is rewritten.
+		if (ledgerMutated) await this._writeLedger(member, ledger);
+		if (itemsMutated) await this._writeItems(member, items);
+		return { items, ledger };
+	}
+
+	async _normalize(member) {
 		const raw = await this._readItemsRaw(member);
 		let itemsMutated = false;
 		const items = [];
@@ -254,7 +285,7 @@ export class FileTriggersAdapter {
 				itemsMutated = true;
 				continue;
 			}
-			if (n !== entry) itemsMutated = true;
+			if (JSON.stringify(n) !== JSON.stringify(entry)) itemsMutated = true;
 			items.push(n);
 		}
 
@@ -293,10 +324,7 @@ export class FileTriggersAdapter {
 			}
 		}
 		ledger.matches = keptMatches;
-
-		if (itemsMutated) await this._writeItems(member, items);
-		if (ledgerMutated) await this._writeLedger(member, ledger);
-		return { items, ledger };
+		return { items, ledger, itemsMutated, ledgerMutated };
 	}
 
 	async listTriggers(member) {
@@ -310,109 +338,115 @@ export class FileTriggersAdapter {
 			throw new Error(`add_trigger: priority must be one of ${PRIORITY_ORDER.join(', ')}`);
 		}
 		optionalEffort(input.effort, 'add_trigger');
-		const state = await this._loadNormalized(member);
-		const trigger = normalizeTrigger({ ...input, id: makeTriggerId() });
-		if (!trigger) throw new Error('add_trigger: invalid trigger');
-		const wasEmpty = state.items.length === 0;
-		state.items.push(trigger);
-		await this._writeItems(member, state.items);
-		// First trigger for this member — anchor the cursor at HEAD so we don't
-		// replay git history. That includes a member whose last trigger was
-		// removed a while ago: pendingMatches stops scanning at zero triggers,
-		// so the old cursor is stale and would backfill everything since.
-		if (!state.ledger.cursor || wasEmpty) {
-			state.ledger.cursor = await this._readHead();
-			await this._writeLedger(member, state.ledger);
-		}
-		this._scannedTo.delete(member);
-		return { id: trigger.id };
+		return this._change(member, async () => {
+			const state = await this._loadLocked(member);
+			const trigger = normalizeTrigger({ ...input, id: makeTriggerId() });
+			if (!trigger) throw new Error('add_trigger: invalid trigger');
+			const wasEmpty = state.items.length === 0;
+			state.items.push(trigger);
+			await this._writeItems(member, state.items);
+			// First trigger for this member — anchor the cursor at HEAD so we don't
+			// replay git history. That includes a member whose last trigger was
+			// removed a while ago: pendingMatches stops scanning at zero triggers,
+			// so the old cursor is stale and would backfill everything since.
+			if (!state.ledger.cursor || wasEmpty) {
+				state.ledger.cursor = await this._readHead();
+				await this._writeLedger(member, state.ledger);
+			}
+			this._scannedTo.delete(member);
+			return { id: trigger.id };
+		});
 	}
 
 	async updateTrigger(member, id, patch) {
 		if (!id) throw new Error('update_trigger: id is required');
 		if (!patch || typeof patch !== 'object') throw new Error('update_trigger: patch required');
-		const state = await this._loadNormalized(member);
-		const idx = state.items.findIndex((t) => t.id === id);
-		if (idx === -1) throw new Error(`update_trigger: ${id} is not in ${member}'s triggers`);
+		return this._change(member, async () => {
+			const state = await this._loadLocked(member);
+			const idx = state.items.findIndex((t) => t.id === id);
+			if (idx === -1) throw new Error(`update_trigger: ${id} is not in ${member}'s triggers`);
 
-		const current = state.items[idx];
-		const next = { ...current };
-		if (patch.priority !== undefined) {
-			if (!isValidPriority(patch.priority)) {
-				throw new Error(`update_trigger: priority must be one of ${PRIORITY_ORDER.join(', ')}`);
-			}
-			next.priority = patch.priority;
-		}
-		if (patch.reason !== undefined) {
-			if (patch.reason === null || patch.reason === '') next.reason = undefined;
-			else next.reason = String(patch.reason);
-		}
-		if (patch.paths !== undefined) {
-			if (patch.paths === null || (Array.isArray(patch.paths) && patch.paths.length === 0)) {
-				next.paths = undefined;
-			} else if (Array.isArray(patch.paths)) {
-				next.paths = patch.paths.filter((p) => typeof p === 'string' && p);
-				if (!next.paths.length) next.paths = undefined;
-			} else {
-				throw new Error('update_trigger: paths must be an array of glob strings');
-			}
-		}
-		if (patch.author !== undefined) {
-			if (patch.author === null || patch.author === '') next.author = undefined;
-			else next.author = String(patch.author);
-		}
-		if (patch.authorNot !== undefined) {
-			if (patch.authorNot === null || patch.authorNot === '') next.authorNot = undefined;
-			else next.authorNot = String(patch.authorNot);
-		}
-		if (patch.messageMatches !== undefined) {
-			if (patch.messageMatches === null || patch.messageMatches === '') {
-				next.messageMatches = undefined;
-			} else {
-				// Validate that the regex compiles so bad patterns are caught at
-				// mutation time, not later during a scan.
-				try {
-					new RegExp(String(patch.messageMatches));
-				} catch (e) {
-					throw new Error(`update_trigger: messageMatches invalid regex: ${e.message}`);
+			const current = state.items[idx];
+			const next = { ...current };
+			if (patch.priority !== undefined) {
+				if (!isValidPriority(patch.priority)) {
+					throw new Error(`update_trigger: priority must be one of ${PRIORITY_ORDER.join(', ')}`);
 				}
-				next.messageMatches = String(patch.messageMatches);
+				next.priority = patch.priority;
 			}
-		}
-		patchEffort(next, patch.effort, 'update_trigger');
-		state.items[idx] = next;
-		await this._writeItems(member, state.items);
-		this._scannedTo.delete(member);
+			if (patch.reason !== undefined) {
+				if (patch.reason === null || patch.reason === '') next.reason = undefined;
+				else next.reason = String(patch.reason);
+			}
+			if (patch.paths !== undefined) {
+				if (patch.paths === null || (Array.isArray(patch.paths) && patch.paths.length === 0)) {
+					next.paths = undefined;
+				} else if (Array.isArray(patch.paths)) {
+					next.paths = patch.paths.filter((p) => typeof p === 'string' && p);
+					if (!next.paths.length) next.paths = undefined;
+				} else {
+					throw new Error('update_trigger: paths must be an array of glob strings');
+				}
+			}
+			if (patch.author !== undefined) {
+				if (patch.author === null || patch.author === '') next.author = undefined;
+				else next.author = String(patch.author);
+			}
+			if (patch.authorNot !== undefined) {
+				if (patch.authorNot === null || patch.authorNot === '') next.authorNot = undefined;
+				else next.authorNot = String(patch.authorNot);
+			}
+			if (patch.messageMatches !== undefined) {
+				if (patch.messageMatches === null || patch.messageMatches === '') {
+					next.messageMatches = undefined;
+				} else {
+					// Validate that the regex compiles so bad patterns are caught at
+					// mutation time, not later during a scan.
+					try {
+						new RegExp(String(patch.messageMatches));
+					} catch (e) {
+						throw new Error(`update_trigger: messageMatches invalid regex: ${e.message}`);
+					}
+					next.messageMatches = String(patch.messageMatches);
+				}
+			}
+			patchEffort(next, patch.effort, 'update_trigger');
+			state.items[idx] = next;
+			await this._writeItems(member, state.items);
+			this._scannedTo.delete(member);
+		});
 	}
 
 	async removeTrigger(member, id) {
 		if (!id) throw new Error('remove_trigger: id is required');
-		const state = await this._loadNormalized(member);
-		const idx = state.items.findIndex((t) => t.id === id);
-		if (idx === -1) throw new Error(`remove_trigger: ${id} is not in ${member}'s triggers`);
-		state.items.splice(idx, 1);
-		await this._writeItems(member, state.items);
+		return this._change(member, async () => {
+			const state = await this._loadLocked(member);
+			const idx = state.items.findIndex((t) => t.id === id);
+			if (idx === -1) throw new Error(`remove_trigger: ${id} is not in ${member}'s triggers`);
+			state.items.splice(idx, 1);
+			await this._writeItems(member, state.items);
 
-		// Drop this trigger's share of any ledger matches immediately, rather than
-		// waiting for the next _loadNormalized cleanup pass.
-		let ledgerMutated = false;
-		const keptMatches = [];
-		for (const m of state.ledger.matches) {
-			if (!m.matchedTriggerIds.includes(id)) {
-				keptMatches.push(m);
-				continue;
+			// Drop this trigger's share of any ledger matches immediately, rather than
+			// waiting for the next _loadNormalized cleanup pass.
+			let ledgerMutated = false;
+			const keptMatches = [];
+			for (const m of state.ledger.matches) {
+				if (!m.matchedTriggerIds.includes(id)) {
+					keptMatches.push(m);
+					continue;
+				}
+				ledgerMutated = true;
+				const remaining = m.matchedTriggerIds.filter((tid) => tid !== id);
+				if (remaining.length > 0) {
+					keptMatches.push({ ...m, matchedTriggerIds: remaining, priority: bestPriorityOf(remaining, state.items) });
+				}
 			}
-			ledgerMutated = true;
-			const remaining = m.matchedTriggerIds.filter((tid) => tid !== id);
-			if (remaining.length > 0) {
-				keptMatches.push({ ...m, matchedTriggerIds: remaining, priority: bestPriorityOf(remaining, state.items) });
+			if (ledgerMutated) {
+				state.ledger.matches = keptMatches;
+				await this._writeLedger(member, state.ledger);
 			}
-		}
-		if (ledgerMutated) {
-			state.ledger.matches = keptMatches;
-			await this._writeLedger(member, state.ledger);
-		}
-		this._scannedTo.delete(member);
+			this._scannedTo.delete(member);
+		});
 	}
 
 	async _readHead() {
@@ -440,41 +474,44 @@ export class FileTriggersAdapter {
 	 * new scan could run.
 	 */
 	async pendingMatches(member) {
-		const state = await this._loadNormalized(member);
-		if (state.items.length === 0) return [];
+		const seen = await this._loadNormalized(member);
+		if (seen.items.length === 0) return [];
+		if (!this.scan) return seen.ledger.matches;
 
 		const head = await this._readHead();
-		if (!head) return state.ledger.matches;
-
-		// First-time scan with items but no cursor — anchor at HEAD without
-		// replaying history, then return nothing this pass.
-		if (!state.ledger.cursor) {
-			state.ledger.cursor = head;
-			await this._writeLedger(member, state.ledger);
+		if (!head) return seen.ledger.matches;
+		if (seen.ledger.cursor && (seen.ledger.cursor === head || this._scannedTo.get(member) === head)) {
 			this._scannedTo.set(member, head);
-			return [];
+			return seen.ledger.matches;
 		}
 
-		if (this._scannedTo.get(member) !== head && state.ledger.cursor !== head) {
-			const commits = await this._gitLogBetween(state.ledger.cursor, head);
-			if (commits == null) {
-				// `git log cursor..HEAD` failed (rebased-away cursor, most likely).
-				// Reset cursor to HEAD so we stop failing on the next pass. Deliberate:
-				// forcing a replay after a branch rewrite would likely produce noise.
+		return this._change(member, async () => {
+			const state = await this._loadLocked(member);
+			if (state.items.length === 0) return [];
+			if (!state.ledger.cursor) {
+				// First-time scan with items but no cursor — anchor at HEAD without
+				// replaying history, then return nothing this pass.
 				state.ledger.cursor = head;
-			} else {
-				const known = new Set(state.ledger.matches.map((m) => m.hash));
-				const newMatches = computeMatches(commits, state.items, member, new Date().toISOString());
-				for (const m of newMatches) {
-					if (!known.has(m.hash)) state.ledger.matches.push(m);
+			} else if (state.ledger.cursor !== head) {
+				const commits = await this._gitLogBetween(state.ledger.cursor, head);
+				// `git log cursor..HEAD` failed (rebased-away cursor, most likely): just
+				// move the cursor to HEAD so we stop failing on the next pass. Deliberate:
+				// forcing a replay after a branch rewrite would likely produce noise.
+				if (commits != null) {
+					const known = new Set(state.ledger.matches.map((m) => m.hash));
+					const newMatches = computeMatches(commits, state.items, member, new Date().toISOString());
+					for (const m of newMatches) {
+						if (!known.has(m.hash)) state.ledger.matches.push(m);
+					}
 				}
 				state.ledger.cursor = head;
 			}
 			await this._writeLedger(member, state.ledger);
-		}
-		this._scannedTo.set(member, head);
-		return state.ledger.matches;
+			this._scannedTo.set(member, head);
+			return state.ledger.matches;
+		});
 	}
+
 
 	async hasPendingMatches(member, priority) {
 		const ceiling = PRIORITY_ORDER.indexOf(priority);
@@ -510,37 +547,39 @@ export class FileTriggersAdapter {
 		if (!hasHashes && !hasTrigger) {
 			throw new Error('clear_trigger_matches: pass `triggerId`, `hashes`, or both');
 		}
-		const state = await this._loadNormalized(member);
-		if (hasTrigger && !state.items.some((t) => t.id === triggerId)) {
-			throw new Error(`clear_trigger_matches: ${triggerId} is not in ${member}'s triggers`);
-		}
-		const targetHashes = hasHashes ? new Set(hashes) : null;
+		return this._change(member, async () => {
+			const state = await this._loadLocked(member);
+			if (hasTrigger && !state.items.some((t) => t.id === triggerId)) {
+				throw new Error(`clear_trigger_matches: ${triggerId} is not in ${member}'s triggers`);
+			}
+			const targetHashes = hasHashes ? new Set(hashes) : null;
 
-		let cleared = 0;
-		const next = [];
-		for (const m of state.ledger.matches) {
-			const hashSelected = !targetHashes || targetHashes.has(m.hash) || targetHashes.has(m.shortHash);
-			if (!hashSelected) {
-				next.push(m);
-				continue;
-			}
-			if (!hasTrigger) {
+			let cleared = 0;
+			const next = [];
+			for (const m of state.ledger.matches) {
+				const hashSelected = !targetHashes || targetHashes.has(m.hash) || targetHashes.has(m.shortHash);
+				if (!hashSelected) {
+					next.push(m);
+					continue;
+				}
+				if (!hasTrigger) {
+					cleared++;
+					continue; // no triggerId given — drop this hash entirely
+				}
+				if (!m.matchedTriggerIds.includes(triggerId)) {
+					next.push(m);
+					continue;
+				}
 				cleared++;
-				continue; // no triggerId given — drop this hash entirely
+				const remaining = m.matchedTriggerIds.filter((id) => id !== triggerId);
+				if (remaining.length > 0) {
+					next.push({ ...m, matchedTriggerIds: remaining, priority: bestPriorityOf(remaining, state.items) });
+				}
 			}
-			if (!m.matchedTriggerIds.includes(triggerId)) {
-				next.push(m);
-				continue;
-			}
-			cleared++;
-			const remaining = m.matchedTriggerIds.filter((id) => id !== triggerId);
-			if (remaining.length > 0) {
-				next.push({ ...m, matchedTriggerIds: remaining, priority: bestPriorityOf(remaining, state.items) });
-			}
-		}
-		state.ledger.matches = next;
-		await this._writeLedger(member, state.ledger);
-		return { cleared };
+			state.ledger.matches = next;
+			await this._writeLedger(member, state.ledger);
+			return { cleared };
+		});
 	}
 
 	/**

@@ -1,7 +1,6 @@
-import { randomBytes } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { withLock } from '../lock.mjs';
+import { lockState, replaceFile } from '../lock.mjs';
 
 /**
  * The todo.json files themselves: reading, and changing one safely.
@@ -18,11 +17,6 @@ import { withLock } from '../lock.mjs';
 
 export function todoPath(teamDir, member) {
 	return join(teamDir, 'members', member, 'todo.json');
-}
-
-/** Locks live with the logs: git-ignored, and never synced between machines. */
-export function lockPath(teamDir, name) {
-	return join(teamDir, '.logs', 'locks', `${name}.lock`);
 }
 
 const isItem = (item) => typeof item === 'object' && item !== null && !Array.isArray(item);
@@ -55,18 +49,6 @@ async function readRaw(teamDir, member, { strict = false } = {}) {
 	return [];
 }
 
-async function writeTodos(teamDir, member, items) {
-	const path = todoPath(teamDir, member);
-	const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-	try {
-		await writeFile(tmp, `${JSON.stringify({ items }, null, '\t')}\n`, 'utf-8');
-		await rename(tmp, path);
-	} catch (err) {
-		await unlink(tmp).catch(() => {});
-		throw err;
-	}
-}
-
 /**
  * Change a member's list under its lock. `change(items)` edits the array in
  * place and returns the caller's result; the file is written only when the
@@ -80,13 +62,16 @@ async function writeTodos(teamDir, member, items) {
  */
 export async function mutateTodos(teamDir, member, change) {
 	await mkdir(dirname(todoPath(teamDir, member)), { recursive: true });
-	return withLock(lockPath(teamDir, `todo-${member}`), async () => {
+	return lockState(teamDir, `todo-${member}`, async () => {
 		const raw = await readRaw(teamDir, member, { strict: true });
 		const items = raw.filter(isItem);
 		const before = JSON.stringify(items);
 		const result = change(items);
 		// What isn't an item goes back as it was: a hand edit went wrong, and it may matter to someone.
-		if (JSON.stringify(items) !== before) await writeTodos(teamDir, member, [...items, ...raw.filter((i) => !isItem(i))]);
+		if (JSON.stringify(items) !== before) {
+			const next = [...items, ...raw.filter((i) => !isItem(i))];
+			await replaceFile(todoPath(teamDir, member), `${JSON.stringify({ items: next }, null, '\t')}\n`);
+		}
 		return result;
 	});
 }

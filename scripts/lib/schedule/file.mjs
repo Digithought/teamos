@@ -1,6 +1,7 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isEffort, optionalEffort, patchEffort } from '../effort.mjs';
+import { lockState, replaceFile } from '../lock.mjs';
 
 /**
  * File-based schedule adapter.
@@ -112,22 +113,38 @@ export class FileScheduleAdapter {
 	}
 
 	/**
-	 * `ensured: true` means the caller already created the directory, so the
-	 * read that produced `events` and this write are back-to-back with nothing
-	 * awaited between them — see `addEvent`.
+	 * Run `fn` holding the member's schedule lock. Every change reads, edits and
+	 * writes inside one: the member's cycle, a chat beside it, the dashboard and
+	 * the runner all change this file. Inside, load with `_loadLocked`.
 	 */
-	async _writeEvents(member, events, { ensured = false } = {}) {
-		const path = this._schedulePath(member);
-		if (!ensured) await mkdir(dirname(path), { recursive: true });
-		await writeFile(path, `${JSON.stringify({ events }, null, '\t')}\n`, 'utf-8');
+	async _change(member, fn) {
+		await mkdir(dirname(this._schedulePath(member)), { recursive: true });
+		return lockState(this.teamDir, `schedule-${member}`, fn);
+	}
+
+	/** Only from inside `_change`. */
+	_writeEvents(member, events) {
+		return replaceFile(this._schedulePath(member), `${JSON.stringify({ events }, null, '\t')}\n`);
+	}
+
+	/** The events in canonical form. A file that wasn't is rewritten, so later reads agree on the ids given here. */
+	async _loadNormalized(member) {
+		const { events, mutated } = await this._normalize(member);
+		return mutated ? this._change(member, () => this._loadLocked(member)) : events;
+	}
+
+	/** The same from inside `_change`. */
+	async _loadLocked(member) {
+		const { events, mutated } = await this._normalize(member);
+		if (mutated) await this._writeEvents(member, events);
+		return events;
 	}
 
 	/**
 	 * Normalize events: assign ids to legacy items, strip the old `recurring`
-	 * flag, drop invalid entries. Persists the file if anything changed so
-	 * subsequent calls see a canonical representation.
+	 * flag, drop invalid entries. `mutated` says the file differs from the result.
 	 */
-	async _loadNormalized(member) {
+	async _normalize(member) {
 		const raw = await this._readRaw(member);
 		let mutated = false;
 		const events = [];
@@ -178,8 +195,7 @@ export class FileScheduleAdapter {
 			if (isEffort(entry.effort)) normalized.effort = entry.effort;
 			events.push(normalized);
 		}
-		if (mutated) await this._writeEvents(member, events);
-		return events;
+		return { events, mutated };
 	}
 
 	/**
@@ -207,12 +223,6 @@ export class FileScheduleAdapter {
 		}
 		const effort = optionalEffort(input.effort, 'add_event');
 
-		// Additive, and two instances of one member can be adding at once (a
-		// chat beside a cycle). This file is reached only through the MCP
-		// tools, so Claude's read-before-write protection never sees it; the
-		// cheap substitute is to build the event first and create the directory
-		// first, leaving no `await` between reading the list and writing it
-		// back. See the same note in tasks/file.mjs and teamos/docs/chat.md.
 		const event = {
 			id: makeEventId(),
 			title: input.title.trim(),
@@ -232,10 +242,11 @@ export class FileScheduleAdapter {
 		if (typeof input.systemKey === 'string' && input.systemKey) {
 			event.systemKey = input.systemKey;
 		}
-		await mkdir(dirname(this._schedulePath(member)), { recursive: true });
-		const events = await this._loadNormalized(member);
-		events.push(event);
-		await this._writeEvents(member, events, { ensured: true });
+		await this._change(member, async () => {
+			const events = await this._loadLocked(member);
+			events.push(event);
+			await this._writeEvents(member, events);
+		});
 		return { id: event.id };
 	}
 
@@ -244,58 +255,62 @@ export class FileScheduleAdapter {
 		if (!patch || typeof patch !== 'object') {
 			throw new Error('update_event: patch is required');
 		}
-		const events = await this._loadNormalized(member);
-		const idx = events.findIndex((e) => e.id === id);
-		if (idx === -1) throw new Error(`update_event: ${id} is not in ${member}'s schedule`);
+		return this._change(member, async () => {
+			const events = await this._loadLocked(member);
+			const idx = events.findIndex((e) => e.id === id);
+			if (idx === -1) throw new Error(`update_event: ${id} is not in ${member}'s schedule`);
 
-		const next = { ...events[idx] };
+			const next = { ...events[idx] };
 
-		if (patch.title !== undefined) {
-			if (typeof patch.title !== 'string' || !patch.title.trim()) {
-				throw new Error('update_event: title cannot be empty');
-			}
-			next.title = patch.title.trim();
-		}
-		if (patch.description !== undefined) {
-			if (patch.description === null || patch.description === '') next.description = undefined;
-			else next.description = String(patch.description);
-		}
-		if (patch.time !== undefined) {
-			if (!isValidIsoTime(patch.time)) {
-				throw new Error('update_event: time must be an ISO-8601 timestamp');
-			}
-			next.time = new Date(patch.time).toISOString();
-		}
-		if (patch.recurrence !== undefined) {
-			if (patch.recurrence === null) {
-				next.recurrence = undefined;
-			} else {
-				const rec = normalizeRecurrence(patch.recurrence);
-				if (!rec) {
-					throw new Error(
-						'update_event: recurrence must have a valid frequency and positive integer interval, or null to clear',
-					);
+			if (patch.title !== undefined) {
+				if (typeof patch.title !== 'string' || !patch.title.trim()) {
+					throw new Error('update_event: title cannot be empty');
 				}
-				next.recurrence = rec;
+				next.title = patch.title.trim();
 			}
-		}
-		if (patch.projectCode !== undefined) {
-			if (patch.projectCode === null || patch.projectCode === '') next.projectCode = undefined;
-			else next.projectCode = String(patch.projectCode);
-		}
-		patchEffort(next, patch.effort, 'update_event');
+			if (patch.description !== undefined) {
+				if (patch.description === null || patch.description === '') next.description = undefined;
+				else next.description = String(patch.description);
+			}
+			if (patch.time !== undefined) {
+				if (!isValidIsoTime(patch.time)) {
+					throw new Error('update_event: time must be an ISO-8601 timestamp');
+				}
+				next.time = new Date(patch.time).toISOString();
+			}
+			if (patch.recurrence !== undefined) {
+				if (patch.recurrence === null) {
+					next.recurrence = undefined;
+				} else {
+					const rec = normalizeRecurrence(patch.recurrence);
+					if (!rec) {
+						throw new Error(
+							'update_event: recurrence must have a valid frequency and positive integer interval, or null to clear',
+						);
+					}
+					next.recurrence = rec;
+				}
+			}
+			if (patch.projectCode !== undefined) {
+				if (patch.projectCode === null || patch.projectCode === '') next.projectCode = undefined;
+				else next.projectCode = String(patch.projectCode);
+			}
+			patchEffort(next, patch.effort, 'update_event');
 
-		events[idx] = next;
-		await this._writeEvents(member, events);
+			events[idx] = next;
+			await this._writeEvents(member, events);
+		});
 	}
 
 	async removeEvent(member, id) {
 		if (!id) throw new Error('remove_event: id is required');
-		const events = await this._loadNormalized(member);
-		const idx = events.findIndex((e) => e.id === id);
-		if (idx === -1) throw new Error(`remove_event: ${id} is not in ${member}'s schedule`);
-		events.splice(idx, 1);
-		await this._writeEvents(member, events);
+		return this._change(member, async () => {
+			const events = await this._loadLocked(member);
+			const idx = events.findIndex((e) => e.id === id);
+			if (idx === -1) throw new Error(`remove_event: ${id} is not in ${member}'s schedule`);
+			events.splice(idx, 1);
+			await this._writeEvents(member, events);
+		});
 	}
 
 	async hasDueEvents(member, now = new Date()) {
@@ -315,28 +330,30 @@ export class FileScheduleAdapter {
 	 */
 	async acknowledgeDue(member, cycleStartTime) {
 		const cutoff = cycleStartTime instanceof Date ? cycleStartTime : new Date(cycleStartTime);
-		const events = await this._loadNormalized(member);
-		let mutated = false;
-		const next = [];
-		for (const event of events) {
-			const eventTime = new Date(event.time);
-			if (eventTime > cutoff) {
-				next.push(event);
-				continue;
-			}
-			if (event.recurrence) {
-				const advanced = nextOccurrence(eventTime, event.recurrence, cutoff);
-				if (event.recurrence.endDate && advanced > new Date(event.recurrence.endDate)) {
-					mutated = true;
+		return this._change(member, async () => {
+			const events = await this._loadLocked(member);
+			let mutated = false;
+			const next = [];
+			for (const event of events) {
+				const eventTime = new Date(event.time);
+				if (eventTime > cutoff) {
+					next.push(event);
 					continue;
 				}
-				next.push({ ...event, time: advanced.toISOString() });
-				mutated = true;
-			} else {
-				mutated = true;
+				if (event.recurrence) {
+					const advanced = nextOccurrence(eventTime, event.recurrence, cutoff);
+					if (event.recurrence.endDate && advanced > new Date(event.recurrence.endDate)) {
+						mutated = true;
+						continue;
+					}
+					next.push({ ...event, time: advanced.toISOString() });
+					mutated = true;
+				} else {
+					mutated = true;
+				}
 			}
-		}
-		if (mutated) await this._writeEvents(member, next);
+			if (mutated) await this._writeEvents(member, next);
+		});
 	}
 
 	/**

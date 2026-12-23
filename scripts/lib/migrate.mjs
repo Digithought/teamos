@@ -1,8 +1,7 @@
-import { copyFile, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { withLock } from './lock.mjs';
-import { lockPath } from './tasks/store.mjs';
+import { lockPath, replaceFile, withLock } from './lock.mjs';
 import { pathExists } from './util.mjs';
 
 /**
@@ -73,10 +72,7 @@ export async function readVersion(teamDir) {
 }
 
 export async function writeVersion(teamDir, version) {
-	const path = schemaPath(teamDir);
-	const tmp = `${path}.${process.pid}.tmp`;
-	await writeFile(tmp, `${JSON.stringify({ version }, null, '\t')}\n`, 'utf-8');
-	await rename(tmp, path);
+	await replaceFile(schemaPath(teamDir), `${JSON.stringify({ version }, null, '\t')}\n`);
 }
 
 function makeBackup(teamDir, id, dryRun) {

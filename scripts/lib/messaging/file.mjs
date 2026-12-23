@@ -1,7 +1,7 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isEffort, optionalEffort } from '../effort.mjs';
+import { lockState, replaceFile } from '../lock.mjs';
 import { isOverdue, oneLine } from '../tasks/deadline.mjs';
 import { closeLinkedTodos, relinkTodos } from '../tasks/store.mjs';
 import { pathExists } from '../util.mjs';
@@ -289,56 +289,36 @@ export class FileMessagingAdapter {
 		}
 	}
 
-	_readMailboxSync(member, kind) {
-		try {
-			const data = JSON.parse(readFileSync(this._mailboxPath(member, kind), 'utf-8'));
-			return Array.isArray(data.items) ? data.items : [];
-		} catch {
-			return [];
-		}
-	}
-
-	/**
-	 * Replace a mailbox through a temp file and a rename, so a reader never
-	 * sees it half-written. A truncated read parses as an empty mailbox: the
-	 * dashboard showed that member's inbox as all handled for one refresh, and
-	 * a read-modify-write that caught it wrote the empty list back for good.
-	 */
-	_writeMailboxSync(member, kind, items) {
-		const path = this._mailboxPath(member, kind);
-		const tmp = `${path}.${process.pid}.tmp`;
-		writeFileSync(tmp, `${JSON.stringify({ items }, null, '\t')}\n`, 'utf-8');
-		renameSync(tmp, path);
-	}
-
 	/**
 	 * Read-modify-write a member's mailboxes as one step.
 	 *
 	 * A mailbox is a JSON list rewritten whole, and every change to one is a
 	 * read-modify-write: a delivery appends, archive and unarchive move an id
-	 * between two lists. Done with awaits between the read and the write, two
-	 * of them interleave and the second writes back what the first removed —
-	 * archive two messages at once from the dashboard and one of them lands
-	 * back in the inbox, dropped from archives. Here the reads, the change and
-	 * the writes run synchronously, so nothing in this process can interleave,
-	 * and the window against another process (a member's MCP server delivering
-	 * mail) is the few microseconds between a read and a rename. (Todo lists
-	 * do take a lock file, tasks/store.mjs: a lost task is a lost question.)
+	 * between two lists. Two that interleave lose one change: archive two
+	 * messages at once and one lands back in the inbox, dropped from archives.
+	 * So one lock covers all of a member's mailboxes, across processes, and
+	 * each is replaced by rename: a truncated read would parse as an empty
+	 * mailbox.
 	 *
 	 * `change` gets the lists by kind and mutates them in place, returning the
 	 * kinds it changed; only those are written.
 	 */
-	_updateMailboxes(member, kinds, change) {
-		mkdirSync(dirname(this._mailboxPath(member, kinds[0])), { recursive: true });
-		const boxes = Object.fromEntries(kinds.map((kind) => [kind, this._readMailboxSync(member, kind)]));
-		const changed = change(boxes);
-		for (const kind of changed) this._writeMailboxSync(member, kind, boxes[kind]);
-		return changed.length > 0;
+	async _updateMailboxes(member, kinds, change) {
+		await mkdir(dirname(this._mailboxPath(member, kinds[0])), { recursive: true });
+		return lockState(this.teamDir, `mailbox-${member}`, async () => {
+			const boxes = {};
+			for (const kind of kinds) boxes[kind] = await this._readMailbox(member, kind);
+			const changed = change(boxes);
+			for (const kind of changed) {
+				await replaceFile(this._mailboxPath(member, kind), `${JSON.stringify({ items: boxes[kind] }, null, '\t')}\n`);
+			}
+			return changed.length > 0;
+		});
 	}
 
 	/** Append one id to a mailbox; a no-op when it is already there. */
 	async _appendToMailbox(member, kind, id) {
-		this._updateMailboxes(member, [kind], (boxes) => {
+		await this._updateMailboxes(member, [kind], (boxes) => {
 			if (boxes[kind].includes(id)) return [];
 			boxes[kind].push(id);
 			return [kind];
@@ -355,8 +335,8 @@ export class FileMessagingAdapter {
 	}
 
 	/** Move an id from one mailbox to another. `missing` runs when it is in neither. */
-	_moveBetweenMailboxes(member, from, to, id, missing) {
-		this._updateMailboxes(member, [from, to], (boxes) => {
+	async _moveBetweenMailboxes(member, from, to, id, missing) {
+		await this._updateMailboxes(member, [from, to], (boxes) => {
 			const idx = boxes[from].indexOf(id);
 			if (idx === -1) {
 				if (boxes[to].includes(id)) return []; // already moved, no-op
@@ -365,7 +345,7 @@ export class FileMessagingAdapter {
 			}
 			boxes[from].splice(idx, 1);
 			if (!boxes[to].includes(id)) boxes[to].push(id);
-			return [from, to];
+			return [to, from]; // in this order, a crash between the two leaves it in both, not neither
 		});
 	}
 
@@ -449,12 +429,19 @@ export class FileMessagingAdapter {
 		await this._appendToMailbox(msg.from, 'sent', msg.id);
 	}
 
+	/** Add fields to a stored message. */
+	_patchMessage(id, patch) {
+		return lockState(this.teamDir, 'messages', async () => {
+			const msg = await this._readRawMessage(id);
+			await replaceFile(this._messagePath(id), serializeMessage({ ...msg, ...patch }));
+		});
+	}
+
 	/** Mark a decide closed and take it out of its human recipients' inboxes. */
 	async _resolve(target, byId, resolution, humans) {
-		const updated = { ...target, resolvedBy: byId, resolvedAt: new Date().toISOString(), resolution };
-		await writeFile(this._messagePath(target.id), serializeMessage(updated), 'utf-8');
+		await this._patchMessage(target.id, { resolvedBy: byId, resolvedAt: new Date().toISOString(), resolution });
 		for (const r of recipientsOf(target)) {
-			if (humans.has(r)) this._moveBetweenMailboxes(r, 'inbox', 'archives', target.id, () => {});
+			if (humans.has(r)) await this._moveBetweenMailboxes(r, 'inbox', 'archives', target.id, () => {});
 		}
 	}
 
@@ -689,8 +676,7 @@ export class FileMessagingAdapter {
 		let unreadRemoved = 0;
 		const stillReachable = [];
 		for (const prev of predecessors) {
-			const updated = { ...prev, supersededBy: id };
-			await writeFile(this._messagePath(prev.id), serializeMessage(updated), 'utf-8');
+			await this._patchMessage(prev.id, { supersededBy: id });
 			// Replacing an old-style question withdraws it. Any other message a
 			// task points at has a newer version, so the task points at that.
 			if (prev.ask === 'decide') await closeLinkedTodos(this.teamDir, prev.id, (item) => item.from === from);
@@ -817,13 +803,13 @@ export class FileMessagingAdapter {
 	}
 
 	async archiveMessage(member, id) {
-		this._moveBetweenMailboxes(member, 'inbox', 'archives', id, () => {
+		await this._moveBetweenMailboxes(member, 'inbox', 'archives', id, () => {
 			throw new Error(`archiveMessage: ${id} is not in ${member}'s inbox`);
 		});
 	}
 
 	async unarchiveMessage(member, id) {
-		this._moveBetweenMailboxes(member, 'archives', 'inbox', id, () => {
+		await this._moveBetweenMailboxes(member, 'archives', 'inbox', id, () => {
 			throw new Error(`unarchiveMessage: ${id} is not in ${member}'s archives`);
 		});
 	}

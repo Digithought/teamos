@@ -35,9 +35,7 @@ This was true before chat existed. The read-only design was written on the assum
 
 The JSON collections — `todo.json`, `schedule.json`, `inbox.json` / `sent.json` / `archives.json` — are never touched with `Edit` or `Write`. They are reached only through the teamos MCP tools, which read the file, modify a list in memory and write it back whole. Claude's read-before-write protection never sees them.
 
-**`todo.json` has a lock**, held across processes from the read to the write (see `docs/tasks.md`, **Concurrent writers**). It needs one because other members and the dashboard write to it too, and a lost write there is a question nobody ever answers.
-
-The others do without. Almost every operation on them is additive: add an event, deliver a message. For those, re-reading immediately before writing is enough, so `addEvent` and `_appendToMailbox` validate, create the directory, then read and write back-to-back with **no `await` in between**. The non-additive ones (`archiveMessage`, `unarchiveMessage`, `acknowledgeDue`) are not protected, and deliberately so: the realistic outcome of that race is one member archiving a message twice.
+Every change to them holds a **lock**, across processes, from the read to the write, and replaces the file by rename (`scripts/lib/lock.mjs`; see `docs/tasks.md`, **Concurrent writers**). They need it because other members, the runners and the dashboard write to them too, and a lost write there is a message or a question nobody ever answers.
 
 ### What is left: semantics
 
@@ -273,7 +271,7 @@ Within that boundary, a chat session has the same reach a cycle does. That is a 
 
 Not built, deliberately:
 
-- **A lease on the member, or locks on the rest.** See **Two Instances, One Member**: the built-in tools cover the files that matter, `todo.json` has its lock, the other JSON collections are safe enough additively, and the residual risk is semantic — which no locking scheme addresses.
+- **A lease on the member.** See **Two Instances, One Member**: the built-in tools cover the files a member edits itself, the JSON collections have their locks, and the residual risk is semantic — which no locking scheme addresses.
 - **Atomic writes (write-tmp-then-rename) in the other adapters.** `todo.json` has them. Still worth doing elsewhere on their own merits — it removes the torn-file window on a crash — but it is not what makes chat safe.
 - **A shared shape for saved chats and messages.** Saved sessions are a second on-disk shape for conversation state next to the one messages have. They live under `.logs/` because they are working state, not records: the archived message stays the record.
 - **Joining a running cycle** stays off the table for the reason at the top of this document.

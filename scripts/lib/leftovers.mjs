@@ -4,7 +4,7 @@
  * background jobs and "I'll finish this next cycle" don't survive it — so edits left behind are
  * orphaned: nobody will come back for them, they block fast-forwards, and on disk they belong
  * to no one.  The runner snapshots the tree before a cycle and compares after; only one member
- * runs at a time, so anything new or changed is that member's.
+ * runs at a time in a checkout (a lane has its own), so anything new or changed is that member's.
  *
  * Signatures are status + content, so a file already dirty before the cycle counts only if the
  * member changed it further.  The team directory is excluded (members write it constantly and
@@ -12,8 +12,9 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
+import { updateJson } from './lock.mjs';
 
 function git(cwd, args, input) {
 	return execFileSync('git', args, { cwd, input, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
@@ -123,29 +124,24 @@ export async function readClaims(teamDir) {
 	}
 }
 
-async function writeClaims(teamDir, claims) {
-	const p = claimsPath(teamDir);
-	await mkdir(join(teamDir, '.logs'), { recursive: true });
-	await writeFile(`${p}.tmp`, JSON.stringify(claims, null, 2));
-	await rename(`${p}.tmp`, p);
-}
+const updateClaims = (teamDir, change) => updateJson(teamDir, 'leftover-claims', claimsPath(teamDir), {}, change);
 
 /** Record `paths` (from `leftoversSince`) as `owner`'s, at their signatures in `snapshot`. */
 export async function recordClaims(teamDir, owner, paths, snapshot) {
 	if (paths.length === 0) return;
-	const claims = await readClaims(teamDir);
-	for (const { path } of paths) {
-		const sig = snapshot.get(path);
-		if (sig) claims[path] = { sig, owner };
-	}
-	await writeClaims(teamDir, claims);
+	await updateClaims(teamDir, (claims) => {
+		for (const { path } of paths) {
+			const sig = snapshot.get(path);
+			if (sig) claims[path] = { sig, owner };
+		}
+	});
 }
 
 /** Drop every claim `owner` holds. */
 export async function releaseClaims(teamDir, owner) {
-	const claims = await readClaims(teamDir);
-	const kept = Object.fromEntries(Object.entries(claims).filter(([, c]) => c.owner !== owner));
-	if (Object.keys(kept).length !== Object.keys(claims).length) await writeClaims(teamDir, kept);
+	await updateClaims(teamDir, (claims) => {
+		for (const [path, c] of Object.entries(claims)) if (c.owner === owner) delete claims[path];
+	});
 }
 
 /** Paths `owner` still holds: claimed, and unchanged since. [{ path, status }] */

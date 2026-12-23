@@ -33,6 +33,9 @@
  *   --weight <pri:n>     Priority weight for fair scheduling (repeatable)
  *   --cadence <pri:dur>  Min time between serving a priority (repeatable)
  *   --budget <pri:n>     Optional max member cycles at a priority per pass (repeatable)
+ *   --lane <name>        Run as a lane beside the main loop (README § Lanes); needs --members
+ *   --members <a,b>      Who the lane may run
+ *   --lane-prompt <file> Text added to every prompt in the lane
  *   --dry-run            List members with work, don't invoke agent
  *   --help               Show this help
  */
@@ -53,7 +56,9 @@ import { runAgent } from './lib/agents/index.mjs';
 import { loadConfig, loadDotEnv, resolveEnvVars } from './lib/config.mjs';
 import { EFFORT_LEVELS, resolveBaseSettings } from './lib/effort.mjs';
 import { watchCodeVersion } from './lib/code-version.mjs';
-import { runCycle, runPass } from './lib/cycle.mjs';
+import { busyWith, checkStop, registerRunner, splitBusy, waitWhilePaused } from './lib/claims.mjs';
+import { runPass } from './lib/cycle.mjs';
+import { laneOptionError, openLane } from './lib/lane.mjs';
 import { buildClerkPrompt, runMaintenance } from './lib/maintenance.mjs';
 import { createMessagingAdapter } from './lib/messaging/index.mjs';
 import { createScheduleAdapter } from './lib/schedule/index.mjs';
@@ -65,7 +70,7 @@ import { createTasksAdapter } from './lib/tasks/index.mjs';
 import { createTriggersAdapter } from './lib/triggers/index.mjs';
 import { createWatchesAdapter } from './lib/watches/index.mjs';
 import { createWake } from './lib/wake.mjs';
-import { buildLogPath, checkStop, ensureLogsDir, pathExists, waitWhilePaused } from './lib/util.mjs';
+import { buildLogPath, ensureLogsDir, pathExists } from './lib/util.mjs';
 import {
 	ensureDailyCheckinEvents,
 	ensureSelfAssessmentEvents,
@@ -131,6 +136,9 @@ function printHelp() {
 		'  --cadence <pri:dur>  Min time between serving a priority (repeatable)',
 		'                         (defaults: pressing:0h, today:4h, thisWeek:1d, later:3d)',
 		'  --budget <pri:n>     Optional max member cycles at a priority per pass (repeatable)',
+		'  --lane <name>        Run as a lane beside the main loop (README § Lanes); needs --members',
+		'  --members <a,b>      Who the lane may run',
+		'  --lane-prompt <file> Text added to every prompt in the lane',
 		"  --dry-run            List members with work, don't invoke agent",
 		'  --help               Show this help',
 	];
@@ -160,6 +168,9 @@ function parseArgs(argv) {
 		leftoverCheck: undefined, // resolved after parsing: defaults to noCommit
 		noClerk: false,
 		clerkOnly: false,
+		lane: null, // a name here; what lane.mjs found out about it once opened
+		members: null,
+		lanePrompt: null,
 		dryRun: false,
 		budgets: {},
 		weights: { ...DEFAULT_PRIORITY_WEIGHTS },
@@ -245,6 +256,15 @@ function parseArgs(argv) {
 			case '--clerk-only':
 				opts.clerkOnly = true;
 				break;
+			case '--lane':
+				opts.lane = argv[++i] ?? '';
+				break;
+			case '--members':
+				opts.members = (argv[++i] ?? '').split(',').map((n) => n.trim()).filter(Boolean);
+				break;
+			case '--lane-prompt':
+				opts.lanePrompt = argv[++i];
+				break;
 			case '--budget': {
 				const spec = argv[++i];
 				if (spec) {
@@ -306,6 +326,17 @@ function parseArgs(argv) {
 		process.exit(1);
 	}
 
+	const laneError = laneOptionError(opts);
+	if (laneError) {
+		console.error(laneError);
+		process.exit(1);
+	}
+	if (opts.lane) {
+		// The shared directory and the team's upkeep are the main loop's.
+		opts.noCommit = true;
+		opts.noClerk = true;
+	}
+
 	// With sync on, the post-pass commit picks up whatever a member left; without it, nothing does.
 	opts.leftoverCheck ??= opts.noCommit;
 
@@ -322,12 +353,22 @@ async function main() {
 	// Load .env before anything else so $VAR references in config resolve
 	loadDotEnv(repoRoot);
 
-	const teamDir = process.env.TEAMOS_TEAM_DIR || join(repoRoot, 'team');
+	let teamDir = process.env.TEAMOS_TEAM_DIR || join(repoRoot, 'team');
 	const version = getVersion();
 
 	if (!(await pathExists(teamDir))) {
 		console.error('team/ directory not found. Run `node teamos/scripts/init.mjs` first.');
 		process.exit(1);
+	}
+
+	if (opts.lane) {
+		try {
+			opts.lane = await openLane({ name: opts.lane, checkout: repoRoot, promptFile: opts.lanePrompt });
+		} catch (err) {
+			console.error(err.message);
+			process.exit(1);
+		}
+		teamDir = opts.lane.teamDir;
 	}
 
 	// ── Load config ──────────────────────────────────────────────────────────
@@ -361,7 +402,7 @@ async function main() {
 		messaging,
 		tasks: await createTasksAdapter(opts.tasks, config, teamDir, { messaging }),
 		schedule: await createScheduleAdapter(opts.schedule, config, teamDir),
-		triggers: await createTriggersAdapter(opts.triggers, config, teamDir, repoRoot),
+		triggers: await createTriggersAdapter(opts.triggers, config, teamDir, repoRoot, { scan: !opts.lane }),
 		watches: await createWatchesAdapter(opts.watches, config, teamDir, repoRoot),
 	};
 
@@ -369,14 +410,20 @@ async function main() {
 	// Everything also works on files that haven't been upgraded, so a failed step
 	// is reported and retried at the next start rather than stopping the team.
 	try {
-		await runMigrations({ teamDir, dryRun: opts.dryRun, log: (line) => console.log(`[migrate] ${line}`) });
+		if (!opts.lane) await runMigrations({ teamDir, dryRun: opts.dryRun, log: (line) => console.log(`[migrate] ${line}`) });
 	} catch (err) {
 		console.error(`[migrate] Failed, carrying on without it: ${err.message}`);
 	}
 
 	// ── Load members ─────────────────────────────────────────────────────────
 	const allMembers = await loadMembers(teamDir);
-	const members = opts.member ? allMembers.filter((m) => m.name === opts.member) : allMembers;
+	const unknown = (opts.members ?? []).filter((name) => !allMembers.some((m) => m.name === name));
+	if (unknown.length > 0) {
+		console.error(`--members: not an active AI member: ${unknown.join(', ')}`);
+		process.exit(1);
+	}
+	const chosen = opts.members ?? (opts.member ? [opts.member] : null);
+	const members = chosen ? allMembers.filter((m) => chosen.includes(m.name)) : allMembers;
 
 	if (members.length === 0) {
 		console.log(
@@ -389,13 +436,14 @@ async function main() {
 
 	// ── Ensure recurring system events ────────────────────────────────────────
 	// Both injectors default to on; disable by setting the corresponding flag
-	// to false under `schedule.autoEvents` in teamos.config.json.
+	// to false under `schedule.autoEvents` in teamos.config.json. A lane leaves
+	// them to the main loop.
 
 	const autoEvents = config.schedule?.autoEvents || {};
-	if (autoEvents.weeklySelfAssessment !== false) {
+	if (!opts.lane && autoEvents.weeklySelfAssessment !== false) {
 		await ensureSelfAssessmentEvents(allMembers, adapters.schedule);
 	}
-	if (autoEvents.dailyCheckin !== false) {
+	if (!opts.lane && autoEvents.dailyCheckin !== false) {
 		await ensureDailyCheckinEvents(allMembers, adapters.schedule);
 	}
 
@@ -466,12 +514,12 @@ async function main() {
 		console.log(`  Cadences: ${cadenceStr}`);
 
 		// Poll watches so a dry run reports the same work a real pass would.
-		for (const member of members) {
+		for (const member of opts.lane ? [] : members) {
 			await adapters.watches.poll(member.name).catch(() => {});
 		}
 
 		const logsDir = await ensureLogsDir(teamDir);
-		const state = await loadSchedulerState(logsDir);
+		const state = await loadSchedulerState(logsDir, opts.lane?.name);
 		console.log(
 			`  Vruntimes: ${Object.entries(state.vruntime)
 				.map(([p, v]) => `${p}:${v.toFixed(3)}`)
@@ -509,9 +557,10 @@ async function main() {
 	const budgetStr = Object.entries(opts.budgets)
 		.map(([p, n]) => `${p}:${n}`)
 		.join(', ');
+	const wakeDir = opts.lane ? null : process.env.TEAMOS_WAKE_DIR; // the main loop's
 	const banner = [
 		'═'.repeat(72),
-		`  teamos (${version})${opts.loop ? ' [loop mode]' : ' [single pass]'}`,
+		`  teamos (${version})${opts.loop ? ' [loop mode]' : ' [single pass]'}${opts.lane ? ` [lane ${opts.lane.name}]` : ''}`,
 		`  ${members.length} active AI member(s): ${members.map((m) => m.name).join(', ')}`,
 		`  Agent: ${opts.agent} | Messaging: ${opts.messaging} | Tasks: ${opts.tasks} | Schedule: ${opts.schedule} | Triggers: ${opts.triggers} | Watches: ${opts.watches} | Sync: ${opts.sync}`,
 		`  Model: ${opts.model} | Effort: ${opts.effort} (before member and item overrides)`,
@@ -519,7 +568,8 @@ async function main() {
 		`  Cadences: ${cadenceStr}`,
 		budgetStr ? `  Budgets: ${budgetStr}` : null,
 		opts.loop ? `  Interval: ${opts.intervalMs / 60000}min` : null,
-		process.env.TEAMOS_WAKE_DIR ? `  Wake markers: ${process.env.TEAMOS_WAKE_DIR}` : null,
+		opts.lane ? `  Checkout: ${repoRoot} | Team: ${teamDir}` : null,
+		wakeDir ? `  Wake markers: ${wakeDir}` : null,
 		'═'.repeat(72),
 	]
 		.filter(Boolean)
@@ -527,13 +577,22 @@ async function main() {
 	console.log(banner);
 
 	const logsDir = await ensureLogsDir(teamDir);
-	const schedulerState = await loadSchedulerState(logsDir);
+	let runner;
+	try {
+		runner = await registerRunner(teamDir, opts.lane?.name);
+	} catch (err) {
+		console.error(err.message);
+		process.exit(1);
+	}
+	opts.runner = runner.name;
+	const schedulerState = await loadSchedulerState(logsDir, opts.lane?.name);
 	// Host wake markers for system members' alerts (wake.mjs); off unless TEAMOS_WAKE_DIR is set.
 	const wake = createWake({
-		wakeDir: process.env.TEAMOS_WAKE_DIR,
+		wakeDir,
 		teamDir,
 		members,
 		messaging: adapters.messaging,
+		isBusy: (name) => busyWith(teamDir, name),
 		consumed: schedulerState.wakeConsumed,
 	});
 
@@ -547,7 +606,7 @@ async function main() {
 		const codeWatch = watchCodeVersion(TEAMOS_ROOT);
 
 		while (true) {
-			if (await checkStop(teamDir)) {
+			if (await checkStop(teamDir, opts.runner)) {
 				console.log('\n[runner] Stop file detected — exiting loop.');
 				break;
 			}
@@ -555,10 +614,11 @@ async function main() {
 			const moved = codeWatch?.changed();
 			if (moved) {
 				console.log(`\n[runner] teamos moved ${moved.from} → ${moved.to} — exiting for a restart onto the new code.`);
-				await saveSchedulerState(logsDir, schedulerState);
+				await saveSchedulerState(logsDir, schedulerState, opts.lane?.name);
+				await runner.release();
 				process.exit(codeWatch.exitCode);
 			}
-			if ((await waitWhilePaused(teamDir)) === 'stop') {
+			if ((await waitWhilePaused(teamDir, opts.runner)) === 'stop') {
 				console.log('\n[runner] Stop file detected — exiting loop.');
 				break;
 			}
@@ -583,8 +643,8 @@ async function main() {
 				wake,
 			});
 
-			// Post-pass maintenance
-			if (!result.stopped) {
+			// Post-pass maintenance: the main loop's
+			if (!result.stopped && !opts.lane) {
 				await runMaintenance({
 					opts,
 					teamDir,
@@ -600,7 +660,7 @@ async function main() {
 			console.log(
 				`\n[runner] Pass ${passNum} complete — ${result.cycleCount} cycle(s), ${result.totalMemberRuns} member run(s).`,
 			);
-			await saveSchedulerState(logsDir, schedulerState);
+			await saveSchedulerState(logsDir, schedulerState, opts.lane?.name);
 
 			if (result.stopped) {
 				console.log('[runner] Stop file detected — exiting loop.');
@@ -619,10 +679,12 @@ async function main() {
 					members,
 					schedulerState.lastServedAt,
 					opts.cadences,
-					(m, p, t) => getMembersWithWork(m, p, t, adapters),
+					// Someone running elsewhere is no reason to start a pass.
+					async (m, p, t) => getMembersWithWork((await splitBusy(t, m)).free, p, t, adapters),
 					syncAdapter ? { syncAdapter, workDir: repoRoot, intervalMs: opts.remotePullMs } : null,
-					adapters,
+					opts.lane ? {} : adapters, // for polling watches, which a lane leaves to the main loop
 					wake,
+					opts.runner,
 				);
 				if (reason === 'stop') {
 					console.log('\n[runner] Stop file detected — exiting loop.');
@@ -655,19 +717,21 @@ async function main() {
 			adapters,
 		});
 
-		await runMaintenance({
-			opts,
-			teamDir,
-			logsDir,
-			version,
-			repoRoot,
-			members,
-			schedulerState,
-			passErrors: result.passErrors,
-			syncAdapter,
-		});
+		if (!opts.lane) {
+			await runMaintenance({
+				opts,
+				teamDir,
+				logsDir,
+				version,
+				repoRoot,
+				members,
+				schedulerState,
+				passErrors: result.passErrors,
+				syncAdapter,
+			});
+		}
 
-		await saveSchedulerState(logsDir, schedulerState);
+		await saveSchedulerState(logsDir, schedulerState, opts.lane?.name);
 
 		if (result.cycleCount >= opts.maxCycles) {
 			console.log(`\n[runner] Reached max cycles (${opts.maxCycles}).`);
@@ -678,6 +742,7 @@ async function main() {
 
 		console.log(`\nDone — ${result.cycleCount} cycle(s), ${result.totalMemberRuns} member run(s).`);
 	}
+	await runner.release();
 }
 
 main().catch((err) => {

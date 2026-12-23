@@ -24,6 +24,7 @@ export default defineConfig(async () => {
 	const { createLogReader } = await import(pathToFileURL(resolve(teamosRoot, 'scripts/lib/logs.mjs')).href);
 	const notes = await import(pathToFileURL(resolve(teamosRoot, 'scripts/lib/notes/store.mjs')).href);
 	const { DashboardViews } = await import(pathToFileURL(resolve(teamosRoot, 'scripts/lib/dashboards/view.mjs')).href);
+	const { updateJson } = await import(pathToFileURL(resolve(teamosRoot, 'scripts/lib/lock.mjs')).href);
 
 	loadDotEnv(projectRoot);
 	const config = resolveEnvVars(await loadConfig(projectRoot));
@@ -45,6 +46,7 @@ export default defineConfig(async () => {
 			svelte(),
 			teamosApi({
 				teamDir,
+				updateJson,
 				ticketsDir: resolve(projectRoot, 'tickets'),
 				siblingDir: resolve(projectRoot, 'tess'),
 				messagingAdapter,

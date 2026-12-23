@@ -330,8 +330,18 @@ interface AuthConfig {
 	identityHeaders?: string[];
 }
 
+/** `updateJson` in scripts/lib/lock.mjs: change a shared file under its lock. The names are shared with the runner. */
+type UpdateJson = <T>(
+	teamDir: string,
+	name: string,
+	path: string,
+	fallback: unknown,
+	change: (data: any) => T | Promise<T>,
+) => Promise<T>;
+
 interface ApiOptions {
 	teamDir: string;
+	updateJson: UpdateJson;
 	ticketsDir?: string;
 	siblingDir?: string;
 	siblingPort?: number;
@@ -551,7 +561,7 @@ function updateFrontmatterFields(content: string, patch: ProfileFields & { body?
 }
 
 export function teamosApi(opts: ApiOptions): Plugin {
-	const { teamDir, siblingDir, messagingAdapter, messagingAdapterName, tasksAdapter, scheduleAdapter, chat, logs, notes, dashboards } = opts;
+	const { teamDir, updateJson, siblingDir, messagingAdapter, messagingAdapterName, tasksAdapter, scheduleAdapter, chat, logs, notes, dashboards } = opts;
 	const siblingPort = opts.siblingPort ?? 3004;
 	const ticketsDir = opts.ticketsDir ?? null;
 	let ticketsAvailable: boolean | null = null;
@@ -974,14 +984,18 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		};
 	}
 
+	const changeMemos = <T>(change: (items: any[]) => T) =>
+		updateJson(teamDir, 'memos', join(teamDir, 'memos.json'), { items: [] }, (data) => change((data.items ??= [])));
+
+	const changeMembers = <T>(change: (members: any[]) => T | Promise<T>) =>
+		updateJson(teamDir, 'members', join(teamDir, 'members.json'), { members: [] }, (data) => change((data.members ??= [])));
+
+	const changeProjects = <T>(change: (projects: any[]) => T) =>
+		updateJson(teamDir, 'projects', join(teamDir, 'projects.json'), { projects: [] }, (data) => change((data.projects ??= [])));
+
 	async function createMemo(memo: MemoInput) {
-		const memosPath = join(teamDir, 'memos.json');
-		const data = await readJson(memosPath, { items: [] });
-		const items: any[] = data.items ?? [];
 		const newMemo = memoRecord(memo, new Date().toISOString());
-		items.push(newMemo);
-		data.items = items;
-		await writeFile(memosPath, JSON.stringify(data, null, '\t'), 'utf-8');
+		await changeMemos((items) => items.push(newMemo));
 		return newMemo;
 	}
 
@@ -997,33 +1011,28 @@ export function teamosApi(opts: ApiOptions): Plugin {
 	 * (teamos/docs/memos.md); changing only its expiry or projects does not.
 	 */
 	async function updateMemo(index: number, memo: MemoInput & { postedAt: string }) {
-		const memosPath = join(teamDir, 'memos.json');
-		const data = await readJson(memosPath, { items: [] });
-		const items: any[] = data.items ?? [];
-		const current = items[index];
-		if (current?.postedAt !== memo.postedAt) return null;
-		const reworded =
-			current.title !== memo.title || current.content !== memo.content || current.importance !== memo.importance;
-		const updated = {
-			...current,
-			...memoRecord(memo, memo.postedAt),
-			...(reworded ? { revisedAt: new Date().toISOString() } : {}),
-		};
-		if (!memo.expiresAt) delete updated.expiresAt;
-		if (!memo.projectCodes?.length) delete updated.projectCodes;
-		items[index] = updated;
-		data.items = items;
-		await writeFile(memosPath, JSON.stringify(data, null, '\t'), 'utf-8');
-		return updated;
+		return changeMemos((items) => {
+			const current = items[index];
+			if (current?.postedAt !== memo.postedAt) return null;
+			const reworded =
+				current.title !== memo.title || current.content !== memo.content || current.importance !== memo.importance;
+			const updated = {
+				...current,
+				...memoRecord(memo, memo.postedAt),
+				...(reworded ? { revisedAt: new Date().toISOString() } : {}),
+			};
+			if (!memo.expiresAt) delete updated.expiresAt;
+			if (!memo.projectCodes?.length) delete updated.projectCodes;
+			items[index] = updated;
+			return updated;
+		});
 	}
 
 	async function archiveMemo(index: number) {
-		const memosPath = join(teamDir, 'memos.json');
-		const data = await readJson(memosPath, { items: [] });
-		const items: any[] = data.items ?? [];
-		if (index < 0 || index >= items.length) throw new Error('Invalid memo index');
-		const [memo] = items.splice(index, 1);
-		await writeFile(memosPath, JSON.stringify(data, null, '\t'), 'utf-8');
+		const memo = await changeMemos((items) => {
+			if (index < 0 || index >= items.length) throw new Error('Invalid memo index');
+			return items.splice(index, 1)[0];
+		});
 		const archivesDir = join(teamDir, 'archives');
 		await mkdir(archivesDir, { recursive: true });
 		const slug = memo.title ? slugify(memo.title) : Date.now().toString();
@@ -1053,12 +1062,10 @@ export function teamosApi(opts: ApiOptions): Plugin {
 			throw new Error('Invalid member name (letters, digits, _ or - only; must start with a letter)');
 		}
 
-		const manifestPath = join(teamDir, 'members.json');
-		const manifest = await readJson(manifestPath, { members: [] });
-		const members: any[] = manifest.members ?? [];
-		if (members.some((m: any) => m.name === name)) {
-			throw new Error(`Member "${name}" already exists`);
-		}
+		const refuseTaken = (members: any[]) => {
+			if (members.some((m: any) => m.name === name)) throw new Error(`Member "${name}" already exists`);
+		};
+		refuseTaken((await readJson(join(teamDir, 'members.json'), {})).members ?? []);
 
 		const fields: ProfileFields = {
 			title: input.title ?? '',
@@ -1090,9 +1097,10 @@ export function teamosApi(opts: ApiOptions): Plugin {
 			type: fields.type ?? 'ai',
 		};
 		if (input.email) entry.email = input.email.trim().toLowerCase();
-		members.push(entry);
-		manifest.members = members;
-		await writeFile(manifestPath, `${JSON.stringify(manifest, null, '\t')}\n`, 'utf-8');
+		await changeMembers((members) => {
+			refuseTaken(members);
+			members.push(entry);
+		});
 		return entry;
 	}
 
@@ -1104,11 +1112,9 @@ export function teamosApi(opts: ApiOptions): Plugin {
 		const updated = updateFrontmatterFields(existing, patch);
 		await writeFile(profilePath, updated, 'utf-8');
 
-		const manifestPath = join(teamDir, 'members.json');
-		const manifest = await readJson(manifestPath, { members: [] });
-		const members: any[] = manifest.members ?? [];
-		const idx = members.findIndex((m: any) => m.name === name);
-		if (idx !== -1) {
+		await changeMembers((members) => {
+			const idx = members.findIndex((m: any) => m.name === name);
+			if (idx === -1) return;
 			const entry = { ...members[idx] };
 			if (patch.title !== undefined) entry.title = patch.title;
 			if (patch.type !== undefined) entry.type = patch.type;
@@ -1119,21 +1125,16 @@ export function teamosApi(opts: ApiOptions): Plugin {
 				else entry.email = String(patch.email).trim().toLowerCase();
 			}
 			members[idx] = entry;
-			manifest.members = members;
-			await writeFile(manifestPath, `${JSON.stringify(manifest, null, '\t')}\n`, 'utf-8');
-		}
+		});
 		return { ok: true };
 	}
 
 	async function deleteMember(name: string) {
-		const manifestPath = join(teamDir, 'members.json');
-		const manifest = await readJson(manifestPath, { members: [] });
-		const members: any[] = manifest.members ?? [];
-		const idx = members.findIndex((m: any) => m.name === name);
-		if (idx === -1) throw new Error(`Member "${name}" not found`);
-		members.splice(idx, 1);
-		manifest.members = members;
-		await writeFile(manifestPath, `${JSON.stringify(manifest, null, '\t')}\n`, 'utf-8');
+		await changeMembers((members) => {
+			const idx = members.findIndex((m: any) => m.name === name);
+			if (idx === -1) throw new Error(`Member "${name}" not found`);
+			members.splice(idx, 1);
+		});
 
 		const memberDir = join(teamDir, 'members', name);
 		await rm(memberDir, { recursive: true, force: true });
@@ -1147,7 +1148,8 @@ export function teamosApi(opts: ApiOptions): Plugin {
 	}
 
 	async function isStopPending(): Promise<boolean> {
-		return dirExists(join(teamDir, '.stop'));
+		// The first runner to see .stop hands it on to the others (scripts/lib/claims.mjs); main.stop is the main loop's.
+		return (await dirExists(join(teamDir, '.stop'))) || dirExists(join(teamDir, '.logs', 'main.stop'));
 	}
 
 	async function pauseCycle(): Promise<{ ok: boolean }> {
@@ -1228,47 +1230,40 @@ export function teamosApi(opts: ApiOptions): Plugin {
 
 					if (path === '/api/projects' && method === 'POST') {
 						const input = JSON.parse(await readBody(req));
-						const projectsPath = join(teamDir, 'projects.json');
-						const data = await readJson(projectsPath, { projects: [] });
-						const projects: any[] = data.projects ?? [];
 						const code = String(input.code ?? '').trim();
 						if (!code) throw new Error('Project code is required');
-						if (projects.some((p: any) => p.code === code)) {
-							throw new Error(`Project "${code}" already exists`);
-						}
 						const entry = {
 							code,
 							name: String(input.name ?? '').trim(),
 							description: String(input.description ?? '').trim(),
 							status: String(input.status ?? 'active').trim(),
 						};
-						projects.push(entry);
-						data.projects = projects;
-						await writeFile(projectsPath, `${JSON.stringify(data, null, '\t')}\n`, 'utf-8');
+						await changeProjects((projects) => {
+							if (projects.some((p: any) => p.code === code)) throw new Error(`Project "${code}" already exists`);
+							projects.push(entry);
+						});
 						return json(res, entry, 201);
 					}
 
 					const projectMatch = path.match(/^\/api\/projects\/([^/]+)$/);
 					if (projectMatch && (method === 'PATCH' || method === 'DELETE')) {
 						const code = decodeURIComponent(projectMatch[1]);
-						const projectsPath = join(teamDir, 'projects.json');
-						const data = await readJson(projectsPath, { projects: [] });
-						const projects: any[] = data.projects ?? [];
-						const idx = projects.findIndex((p: any) => p.code === code);
-						if (idx === -1) return json(res, { error: 'Project not found' }, 404);
-						if (method === 'DELETE') {
-							projects.splice(idx, 1);
-						} else {
-							const patchBody = JSON.parse(await readBody(req));
+						const patchBody = method === 'PATCH' ? JSON.parse(await readBody(req)) : null;
+						const found = await changeProjects((projects) => {
+							const idx = projects.findIndex((p: any) => p.code === code);
+							if (idx === -1) return false;
+							if (method === 'DELETE') {
+								projects.splice(idx, 1);
+								return true;
+							}
 							const entry = { ...projects[idx] };
 							if (patchBody.name !== undefined) entry.name = String(patchBody.name).trim();
 							if (patchBody.description !== undefined) entry.description = String(patchBody.description).trim();
 							if (patchBody.status !== undefined) entry.status = String(patchBody.status).trim();
 							projects[idx] = entry;
-						}
-						data.projects = projects;
-						await writeFile(projectsPath, `${JSON.stringify(data, null, '\t')}\n`, 'utf-8');
-						return json(res, { ok: true });
+							return true;
+						});
+						return found ? json(res, { ok: true }) : json(res, { error: 'Project not found' }, 404);
 					}
 
 					if (path === '/api/org' && method === 'GET') {

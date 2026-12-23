@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { isEffort, optionalEffort } from '../effort.mjs';
+import { lockState, replaceFile } from '../lock.mjs';
 import { PRIORITY_ORDER } from '../scheduler.mjs';
 
 /**
@@ -256,30 +257,48 @@ export class FileWatchesAdapter {
 		// that had already been woken about a down runner would be woken again
 		// (or, worse, silently re-baselined onto the broken state). The moved
 		// map wins only when the new file has nothing yet.
-		if (legacyObserved) {
-			if (Object.keys(observed).length === 0) observed = legacyObserved;
-			await this._writeObserved(member, observed);
-			await this._writeItems(member, items);
-		}
-
-		return { items, observed };
+		if (legacyObserved && Object.keys(observed).length === 0) observed = legacyObserved;
+		return { items, observed, legacy: legacyObserved !== null };
 	}
 
 	async _writeItems(member, items) {
 		const path = this._path(member);
 		await mkdir(dirname(path), { recursive: true });
-		await writeFile(path, `${JSON.stringify({ items: items ?? [] }, null, '\t')}\n`, 'utf-8');
+		await replaceFile(path, `${JSON.stringify({ items: items ?? [] }, null, '\t')}\n`);
 	}
 
 	async _writeObserved(member, observed) {
 		const path = this._observedPath(member);
 		await mkdir(dirname(path), { recursive: true });
-		await writeFile(path, `${JSON.stringify({ observed: observed ?? {} }, null, '\t')}\n`, 'utf-8');
+		await replaceFile(path, `${JSON.stringify({ observed: observed ?? {} }, null, '\t')}\n`);
 	}
 
+	/**
+	 * Run `fn` holding the member's watch lock, which covers both files. Every
+	 * change reads, edits and writes inside one; inside, load with `_loadLocked`.
+	 */
+	_change(member, fn) {
+		return lockState(this.teamDir, `watches-${member}`, fn);
+	}
+
+	/** `{ items, observed }` in canonical form, rewriting whichever file wasn't. */
 	async _loadNormalized(member) {
+		const { items, observed, itemsMutated, observedMutated } = await this._normalize(member);
+		return itemsMutated || observedMutated ? this._change(member, () => this._loadLocked(member)) : { items, observed };
+	}
+
+	/** The same from inside `_change`. */
+	async _loadLocked(member) {
+		const { items, observed, itemsMutated, observedMutated } = await this._normalize(member);
+		// Observations first: a legacy watched.json still holds them until it is rewritten.
+		if (observedMutated) await this._writeObserved(member, observed);
+		if (itemsMutated) await this._writeItems(member, items);
+		return { items, observed };
+	}
+
+	async _normalize(member) {
 		const raw = await this._readRaw(member);
-		let itemsMutated = false;
+		let itemsMutated = raw.legacy;
 		const items = [];
 		for (const entry of raw.items) {
 			const n = normalizeWatch(entry);
@@ -287,7 +306,7 @@ export class FileWatchesAdapter {
 				itemsMutated = true;
 				continue;
 			}
-			if (n !== entry) itemsMutated = true;
+			if (JSON.stringify(n) !== JSON.stringify(entry)) itemsMutated = true;
 			items.push(n);
 		}
 		// Drop observation state for watches that no longer exist.
@@ -295,10 +314,8 @@ export class FileWatchesAdapter {
 		for (const item of items) {
 			if (raw.observed[item.id]) observed[item.id] = raw.observed[item.id];
 		}
-		const observedMutated = Object.keys(observed).length !== Object.keys(raw.observed).length;
-		if (itemsMutated) await this._writeItems(member, items);
-		if (observedMutated) await this._writeObserved(member, observed);
-		return { items, observed };
+		const observedMutated = raw.legacy || Object.keys(observed).length !== Object.keys(raw.observed).length;
+		return { items, observed, itemsMutated, observedMutated };
 	}
 
 	async listWatches(member) {
@@ -327,29 +344,33 @@ export class FileWatchesAdapter {
 			}
 		}
 		optionalEffort(input.effort, 'add_watch');
-		const state = await this._loadNormalized(member);
-		const watch = normalizeWatch({
-			...input,
-			params: Object.keys(params).length ? params : undefined,
-			id: makeWatchId(),
+		return this._change(member, async () => {
+			const state = await this._loadLocked(member);
+			const watch = normalizeWatch({
+				...input,
+				params: Object.keys(params).length ? params : undefined,
+				id: makeWatchId(),
+			});
+			if (!watch) throw new Error('add_watch: invalid watch');
+			state.items.push(watch);
+			await this._writeItems(member, state.items);
+			this._lastPollAt.delete(member);
+			return { id: watch.id };
 		});
-		if (!watch) throw new Error('add_watch: invalid watch');
-		state.items.push(watch);
-		await this._writeItems(member, state.items);
-		this._lastPollAt.delete(member);
-		return { id: watch.id };
 	}
 
 	async removeWatch(member, id) {
 		if (!id) throw new Error('remove_watch: id is required');
-		const state = await this._loadNormalized(member);
-		const idx = state.items.findIndex((w) => w.id === id);
-		if (idx === -1) throw new Error(`remove_watch: ${id} is not in ${member}'s watches`);
-		state.items.splice(idx, 1);
-		delete state.observed[id];
-		await this._writeItems(member, state.items);
-		await this._writeObserved(member, state.observed);
-		this._lastPollAt.delete(member);
+		return this._change(member, async () => {
+			const state = await this._loadLocked(member);
+			const idx = state.items.findIndex((w) => w.id === id);
+			if (idx === -1) throw new Error(`remove_watch: ${id} is not in ${member}'s watches`);
+			state.items.splice(idx, 1);
+			delete state.observed[id];
+			await this._writeItems(member, state.items);
+			await this._writeObserved(member, state.observed);
+			this._lastPollAt.delete(member);
+		});
 	}
 
 	/** Every probe the host has registered — for `list_probes` and the docs. */
@@ -386,11 +407,19 @@ export class FileWatchesAdapter {
 
 		// Probes run concurrently — each has its own kill timeout, so one that
 		// hangs costs its timeout, not the loop.
-		const runs = await Promise.all(state.items.map((watch) => this._runProbe(watch)));
+		const runs = new Map(await Promise.all(state.items.map(async (watch) => [watch.id, await this._runProbe(watch)])));
 
-		for (let i = 0; i < state.items.length; i++) {
-			const watch = state.items[i];
-			const run = runs[i];
+		// Probes take seconds, so the results go onto the state as it is now: a
+		// cycle may have acknowledged, or removed a watch, meanwhile.
+		await this._change(member, () => this._record(member, runs, now));
+	}
+
+	/** Store probe results (watch id → run) as each watch's latest observation. Only from inside `_change`. */
+	async _record(member, runs, now) {
+		const state = await this._loadLocked(member);
+		for (const watch of state.items) {
+			const run = runs.get(watch.id);
+			if (!run) continue; // added since the probes ran
 			const { status, signature } = classify(watch, run);
 			const latest = {
 				status,
@@ -467,22 +496,24 @@ export class FileWatchesAdapter {
 	 */
 	async acknowledgeObservations(member, delivered, now = new Date()) {
 		if (!Array.isArray(delivered) || delivered.length === 0) return;
-		const state = await this._loadNormalized(member);
-		let mutated = false;
-		for (const shown of delivered) {
-			const obs = state.observed[shown.watchId];
-			if (!obs) continue; // watch removed mid-cycle
-			state.observed[shown.watchId] = {
-				signature: shown.signature,
-				status: shown.status,
-				since: shown.observedAt,
-				lastFiredAt: now.toISOString(),
-				latest: obs.latest,
-			};
-			mutated = true;
-		}
-		if (!mutated) return;
-		await this._writeObserved(member, state.observed);
+		return this._change(member, async () => {
+			const state = await this._loadLocked(member);
+			let mutated = false;
+			for (const shown of delivered) {
+				const obs = state.observed[shown.watchId];
+				if (!obs) continue; // watch removed mid-cycle
+				state.observed[shown.watchId] = {
+					signature: shown.signature,
+					status: shown.status,
+					since: shown.observedAt,
+					lastFiredAt: now.toISOString(),
+					latest: obs.latest,
+				};
+				mutated = true;
+			}
+			if (!mutated) return;
+			await this._writeObserved(member, state.observed);
+		});
 	}
 
 	/**

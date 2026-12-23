@@ -39,12 +39,13 @@ import { FileTriggersAdapter } from './file.mjs';
  * Create a triggers adapter based on configuration.
  *
  * Currently only the file adapter ships; see teamos/docs/triggers.md for the
- * MCP contract future adapters would implement.
+ * MCP contract future adapters would implement. `options.scan: false` is for
+ * a lane: see FileTriggersAdapter.
  */
-export async function createTriggersAdapter(adapterName, _config, teamDir, repoRoot) {
+export async function createTriggersAdapter(adapterName, _config, teamDir, repoRoot, options) {
 	switch (adapterName) {
 		case 'file':
-			return new FileTriggersAdapter(teamDir, repoRoot);
+			return new FileTriggersAdapter(teamDir, repoRoot, options);
 		default:
 			throw new Error(`Unknown triggers adapter: ${adapterName}. Available: file`);
 	}

@@ -1,14 +1,19 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { checkStop, MAIN } from './claims.mjs';
+import { replaceFile } from './lock.mjs';
 import { PRIORITY_ORDER } from './scheduler.mjs';
-import { checkPause, checkStop } from './util.mjs';
+import { checkPause } from './util.mjs';
 import { WAKE_POLL_MS } from './wake.mjs';
 
 const IDLE_POLL_MS = 30 * 1000;
 
-export async function loadSchedulerState(logsDir) {
+/** A lane keeps its own state: it serves other members at its own pace. */
+const statePath = (logsDir, lane) => join(logsDir, lane ? `scheduler-state.${lane}.json` : 'scheduler-state.json');
+
+export async function loadSchedulerState(logsDir, lane = null) {
 	try {
-		const raw = await readFile(join(logsDir, 'scheduler-state.json'), 'utf-8');
+		const raw = await readFile(statePath(logsDir, lane), 'utf-8');
 		const state = JSON.parse(raw);
 		const now = Date.now();
 		const lastServedAt = {};
@@ -37,7 +42,7 @@ export async function loadSchedulerState(logsDir) {
 	}
 }
 
-export async function saveSchedulerState(logsDir, state) {
+export async function saveSchedulerState(logsDir, state, lane = null) {
 	const out = {
 		lastServedAt: state.lastServedAt,
 		lastServedMember: state.lastServedMember,
@@ -47,9 +52,7 @@ export async function saveSchedulerState(logsDir, state) {
 		wakeConsumed: state.wakeConsumed,
 		updatedAt: new Date().toISOString(),
 	};
-	await writeFile(join(logsDir, 'scheduler-state.json'), `${JSON.stringify(out, null, '\t')}\n`, 'utf-8').catch(
-		() => {},
-	);
+	await replaceFile(statePath(logsDir, lane), `${JSON.stringify(out, null, '\t')}\n`).catch(() => {});
 }
 
 /**
@@ -65,6 +68,7 @@ export async function saveSchedulerState(logsDir, state) {
  *   the interval
  * @param {Object} [wake] - host wake markers (see wake.mjs); when set, they
  *   are checked every WAKE_POLL_MS and a due one ends the wait with 'wake'
+ * @param {string} [runner] - this runner's name, for its stop file (claims.mjs)
  */
 export async function idleWait(
 	ms,
@@ -76,11 +80,12 @@ export async function idleWait(
 	remote = null,
 	adapters = {},
 	wake = null,
+	runner = MAIN,
 ) {
 	const end = Date.now() + ms;
 	let lastRemotePullAt = Date.now();
 	while (Date.now() < end) {
-		if (await checkStop(teamDir)) return 'stop';
+		if (await checkStop(teamDir, runner)) return 'stop';
 
 		// When paused, skip remote pull + work detection — just tick the idle
 		// clock. The main loop will see .pause at the top of the next pass and

@@ -93,7 +93,7 @@ teamos/scripts/
 
 **`state.mjs`** — `loadSchedulerState()`, `saveSchedulerState()`, `idleWait()`. Handles `scheduler-state.json` persistence and the idle-wait polling loop.
 
-**`util.mjs`** — `pathExists()`, `readTextOrEmpty()`, `checkStop()`, `formatTimestamp()`, `slugify()`. Stateless helpers.
+**`util.mjs`** — `pathExists()`, `readTextOrEmpty()`, `formatTimestamp()`, `slugify()`. Stateless helpers.
 
 ## Messaging Adapter
 

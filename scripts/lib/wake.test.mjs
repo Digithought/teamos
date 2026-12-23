@@ -104,6 +104,19 @@ test('a member woken recently waits out the gap; a newer marker wakes it after',
 	});
 });
 
+test('a member running in a lane is not woken; the marker waits for them', async () => {
+	await withTeam(async (t) => {
+		await hostDeliver(t.teamDir, 'Monitor', 'Cy');
+		await touch(t.wakeDir, 'Cy');
+		let busy = true;
+		const { wake } = make(t, { isBusy: async (name) => name === 'Cy' && busy });
+		assert.equal(await wake.pending(), false);
+		assert.deepEqual(await wake.take(), []);
+		busy = false;
+		assert.deepEqual((await wake.take()).map((m) => m.name), ['Cy']);
+	});
+});
+
 test('an idle runner starts the next pass when a wake falls due, without waiting out its poll', async () => {
 	await withTeam(async (t) => {
 		await hostDeliver(t.teamDir, 'Monitor', 'Cy');

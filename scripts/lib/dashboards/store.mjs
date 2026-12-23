@@ -9,6 +9,7 @@
 import { dashError, listInside, memberRoot, readInside, removeInside, requireName, writeInside } from './files.mjs';
 import { listFeeds } from './feeds.mjs';
 import { boundFeeds, componentOf, validateDashboard, validatePanel } from './schema.mjs';
+import { lockState } from '../lock.mjs';
 
 export const MAX_PANEL_BYTES = 64 * 1024;
 export const MAX_COMPONENT_BYTES = 256 * 1024;
@@ -130,13 +131,18 @@ async function currentDashboard(root) {
 
 /**
  * Changes run one at a time: an agent often sends several tool calls at once,
- * and each reads dashboard.json before writing it.
+ * and each reads dashboard.json before writing it. The queue keeps this
+ * process's calls in the order they came; the lock keeps other processes (a
+ * chat beside a cycle) out.
  */
 let changes = Promise.resolve();
 const inTurn =
 	(change) =>
-	(...args) => {
-		const result = changes.then(() => change(...args));
+	(teamDir, member, ...args) => {
+		const result = changes.then(async () => {
+			await memberRoot(teamDir, member); // also vets the name before it becomes a file name
+			return lockState(teamDir, `dashboard-${member}`, () => change(teamDir, member, ...args));
+		});
 		changes = result.catch(() => {});
 		return result;
 	};

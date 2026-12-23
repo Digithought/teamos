@@ -89,7 +89,7 @@ Same shape as message ids. Lexically sortable by creation time; four random base
 
 ### Concurrent writers
 
-A list is one JSON file rewritten whole, and several processes change it: the member's cycle, a chat with the same member, the dashboard, another member assigning a task, the CLI. So every change holds a lock file, `team/.logs/locks/todo-<name>.lock`, from the read to the write, and replaces the list with a rename (`scripts/lib/tasks/store.mjs`). A lock left by a dead process is taken over after 10 seconds. A list that doesn't parse is reported as unreadable to its owner, in the prompt and on the dashboard, and no change will write over it: fix it by hand. Entries in it that aren't items are ignored and kept.
+A list is one JSON file rewritten whole, and several processes change it: the member's cycle, a chat with the same member, the dashboard, another member assigning a task, the CLI. So every change holds a lock file, `team/.logs/locks/todo-<name>.lock`, from the read to the write, and replaces the list with a rename (`scripts/lib/tasks/store.mjs`). A lock left by a dead process is taken over at once, or after 10 seconds when the process can't be looked up (another container, or not Linux). A list that doesn't parse is reported as unreadable to its owner, in the prompt and on the dashboard, and no change will write over it: fix it by hand. Entries in it that aren't items are ignored and kept.
 
 ## Assigned tasks
 

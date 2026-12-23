@@ -1,5 +1,6 @@
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { lockState, replaceFile } from '../lock.mjs';
 
 /**
  * Phone push for urgent questions.
@@ -41,11 +42,7 @@ function readState(path) {
 	}
 }
 
-function writeState(path, state) {
-	const tmp = `${path}.${process.pid}.tmp`;
-	writeFileSync(tmp, `${JSON.stringify(state)}\n`, 'utf-8');
-	renameSync(tmp, path);
-}
+const writeState = (path, state) => replaceFile(path, `${JSON.stringify(state)}\n`);
 
 /**
  * Page the push member about `msg`, an urgent question put to them, given in
@@ -78,7 +75,6 @@ export async function notifyUrgent(teamDir, msg, { env = process.env, fetchImpl 
 	} catch {
 		return 'failed';
 	}
-	const state = readState(statePath);
 
 	let url = '';
 	const file = env.TEAMOS_PUSH_URL_FILE;
@@ -89,23 +85,27 @@ export async function notifyUrgent(teamDir, msg, { env = process.env, fetchImpl 
 			url = '';
 		}
 	}
-	if (!/^https?:\/\/\S+$/.test(url)) {
-		// Say so once, not on every urgent task, until a URL turns up.
-		if (!state.unconfigured) {
-			log(file ? 'unconfigured (push URL file missing, unreadable or not a URL)' : 'unconfigured (TEAMOS_PUSH_URL_FILE not set)');
-			writeState(statePath, { ...state, unconfigured: true });
+	// Counted before sending, and under a lock, so concurrent senders in other processes share one budget.
+	const refused = await lockState(teamDir, 'push', async () => {
+		const state = readState(statePath);
+		if (!/^https?:\/\/\S+$/.test(url)) {
+			// Say so once, not on every urgent task, until a URL turns up.
+			if (!state.unconfigured) {
+				log(file ? 'unconfigured (push URL file missing, unreadable or not a URL)' : 'unconfigured (TEAMOS_PUSH_URL_FILE not set)');
+				await writeState(statePath, { ...state, unconfigured: true });
+			}
+			return 'unconfigured';
 		}
-		return 'unconfigured';
-	}
-
-	const recent = state.sent.filter((t) => now - t < RATE_WINDOW_MS);
-	if (recent.length >= RATE_LIMIT) {
-		log(`rate-limited (${recent.length} in the last hour)`);
-		writeState(statePath, { sent: recent, unconfigured: false });
-		return 'rate-limited';
-	}
-	// Count it before sending, so a concurrent sender in another process sees it.
-	writeState(statePath, { sent: [...recent, now], unconfigured: false });
+		const recent = state.sent.filter((t) => now - t < RATE_WINDOW_MS);
+		if (recent.length >= RATE_LIMIT) {
+			log(`rate-limited (${recent.length} in the last hour)`);
+			await writeState(statePath, { sent: recent, unconfigured: false });
+			return 'rate-limited';
+		}
+		await writeState(statePath, { sent: [...recent, now], unconfigured: false });
+		return null;
+	}).catch(() => 'failed');
+	if (refused) return refused;
 
 	const headers = { 'Content-Type': 'text/plain; charset=utf-8', Title: 'Urgent: a decision needs you', Priority: 'high' };
 	const dashboard = (env.TEAMOS_DASHBOARD_URL || '').trim().replace(/\/+$/, '');
