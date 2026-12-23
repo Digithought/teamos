@@ -419,6 +419,16 @@ const CUSTOM = {
 	},
 };
 
+/** Every prop a built-in or custom panel may have, less a custom component's own. The `set_panel` tool names them all. */
+export const PANEL_PROPS = [
+	...new Set([
+		'title',
+		...Object.values(PANEL_TYPES).flatMap((def) => [...Object.keys(def.required), ...Object.keys(def.optional ?? {})]),
+		...Object.keys(COMMON),
+		...Object.keys(CUSTOM),
+	]),
+];
+
 /** The component a `custom:<name>` type names, or null for a built-in type. */
 export function componentOf(type) {
 	return typeof type === 'string' && type.startsWith('custom:') ? type.slice('custom:'.length) : null;
@@ -434,6 +444,45 @@ function check(run, ctxOptions) {
 
 function typeError(type) {
 	return `type must be one of ${Object.keys(PANEL_TYPES).join(', ')}, or "custom:<component>"; got ${show(type)}`;
+}
+
+/**
+ * A tool call's props, with any that arrived as JSON text turned back into what
+ * they say. An MCP client may send a list, a binding or a number as text when
+ * the tool's schema doesn't give its type.
+ *
+ * Text stays text wherever the prop takes text, so a title of "2026" is safe.
+ * The exception is a whole binding, which nobody means to show. A prop with no
+ * check (a component's own) is only read as JSON if it is a list or an object.
+ */
+function readSent(props, checks) {
+	return Object.fromEntries(
+		Object.entries(props).map(([key, value]) => [key, readSentValue(value, Object.hasOwn(checks, key) ? checks[key] : null, key)]),
+	);
+}
+
+function readSentValue(value, run, key) {
+	if (typeof value !== 'string') return value;
+	let parsed;
+	try {
+		parsed = JSON.parse(value);
+	} catch {
+		return value;
+	}
+	if (parsed === null || typeof parsed === 'string') return value;
+	if (isBinding(parsed) || isWorst(parsed)) return parsed;
+	if (!run) return typeof parsed === 'object' ? parsed : value;
+	return check((ctx) => run(value, key, ctx), { strict: true, bindings: true }).length > 0 ? parsed : value;
+}
+
+export function readSentPanel(panel) {
+	const def = Object.hasOwn(PANEL_TYPES, panel.type) ? PANEL_TYPES[panel.type] : null;
+	const own = def ? { ...def.required, ...def.optional } : CUSTOM;
+	return readSent(panel, { title: text(120), ...COMMON, ...own });
+}
+
+export function readSentDashboard(dashboard) {
+	return readSent(dashboard, DASHBOARD_FIELDS);
 }
 
 /** Problems with a panel as written (bindings still in place). Empty when it's fine. */
@@ -501,34 +550,32 @@ export function mergeFeed(type, props, raw) {
 
 // ─── dashboard.json ──────────────────────────────────────────────────────────
 
-const DASHBOARD = shape(
-	{},
-	{
-		headline: text(300),
-		status: statusOf(STATUSES),
-		layout: (v, path, ctx) => {
-			if (!Array.isArray(v)) return ctx.fail(path, `must be a list of sections, got ${show(v)}`);
-			if (v.length > 30) return ctx.fail(path, `has ${v.length} sections; the limit is 30`);
-			const seen = new Set();
-			v.forEach((section, i) => {
-				const at = `${path}[${i}]`;
-				shape(
-					{
-						panels: listOf(
-							(id, p, c) => {
-								if (!isName(id)) c.fail(p, `is not a valid panel id (lowercase letters, digits, "-", max ${MAX_NAME}): ${show(id)}`);
-								else if (seen.has(id)) c.fail(p, `lists "${id}" a second time`);
-								seen.add(id);
-							},
-							{ max: 60 },
-						),
-					},
-					{ title: text(120), columns: oneOf([1, 2, 3, 4]) },
-				)(section, at, { ...ctx, bindings: false });
-			});
-		},
+const DASHBOARD_FIELDS = {
+	headline: text(300),
+	status: statusOf(STATUSES),
+	layout: (v, path, ctx) => {
+		if (!Array.isArray(v)) return ctx.fail(path, `must be a list of sections, got ${show(v)}`);
+		if (v.length > 30) return ctx.fail(path, `has ${v.length} sections; the limit is 30`);
+		const seen = new Set();
+		v.forEach((section, i) => {
+			const at = `${path}[${i}]`;
+			shape(
+				{
+					panels: listOf(
+						(id, p, c) => {
+							if (!isName(id)) c.fail(p, `is not a valid panel id (lowercase letters, digits, "-", max ${MAX_NAME}): ${show(id)}`);
+							else if (seen.has(id)) c.fail(p, `lists "${id}" a second time`);
+							seen.add(id);
+						},
+						{ max: 60 },
+					),
+				},
+				{ title: text(120), columns: oneOf([1, 2, 3, 4]) },
+			)(section, at, { ...ctx, bindings: false });
+		});
 	},
-);
+};
+const DASHBOARD = shape({}, DASHBOARD_FIELDS);
 
 /** Problems with dashboard.json. `headline` may bind to a feed, `status` may also be `$worst`. */
 export function validateDashboard(dashboard, { bindings = true } = {}) {

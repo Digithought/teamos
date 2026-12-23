@@ -22,6 +22,17 @@ test('inline marks', () => {
 	assert.equal(parseMarkdown('see https://example.com/a.')[0].children[1].url, 'https://example.com/a');
 });
 
+test('tables', () => {
+	const [para, table, after] = parseMarkdown('Limits:\n| Plan | We show |\n|---|:--:|\n| **Free** | 25 |\n| a \\| b |\n\nEnd');
+	assert.deepEqual([para.kind, table.kind, after.kind], ['para', 'table', 'para']);
+	assert.deepEqual(table.head.map(text), ['Plan', 'We show']);
+	assert.deepEqual(table.rows.map((row) => row.map(text)), [['Free', '25'], ['a | b', '']]);
+	assert.equal(table.rows[0][0][0].kind, 'strong');
+	for (const source of ['a | b\nc | d', 'a | b\n---', '| a | b |\n|---|']) {
+		assert.ok(parseMarkdown(source).every((b) => b.kind !== 'table'), source);
+	}
+});
+
 test('HTML and unsafe links stay as text', () => {
 	const [para] = parseMarkdown('<img src=x onerror=alert(1)>');
 	assert.deepEqual(para.children, [{ kind: 'text', text: '<img src=x onerror=alert(1)>' }]);
@@ -36,6 +47,7 @@ test('hostile input is read quickly', () => {
 	const sources = [
 		'*'.repeat(40_000), '['.repeat(40_000), '**a'.repeat(13_000), '_a '.repeat(13_000), '> '.repeat(20_000), '`'.repeat(40_000),
 		'- '.repeat(20_000), 'https://'.repeat(5_000), '~~a'.repeat(13_000), ' '.repeat(40_000), '- - - x'.repeat(5_000), '#'.repeat(3) + ' #'.repeat(20_000),
+		`a|b\n|-${' '.repeat(40_000)}x`, `a|b\n${'|-'.repeat(20_000)}`, 'a|b\n'.repeat(10_000),
 	];
 	for (const source of sources) {
 		const started = performance.now();

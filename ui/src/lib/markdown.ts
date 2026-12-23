@@ -4,8 +4,8 @@
  * break out of: a tag in the source shows as the characters typed.
  *
  * Covers headings, paragraphs, nested lists, quotes, code, rules, bold,
- * italic, strikethrough and links (http(s), or "#/..." within the dashboard).
- * Tables and images aren't covered; a table has its own panel type.
+ * italic, strikethrough, links (http(s), or "#/..." within the dashboard) and
+ * tables. Images aren't covered.
  */
 
 export type Inline =
@@ -20,6 +20,7 @@ export type Block =
 	| { kind: 'code'; text: string }
 	| { kind: 'quote'; children: Block[] }
 	| { kind: 'list'; ordered: boolean; start: number; items: Block[][] }
+	| { kind: 'table'; head: Inline[][]; rows: Inline[][][] }
 	| { kind: 'rule' };
 
 /** Deeper nesting than this is drawn as plain text. */
@@ -33,6 +34,21 @@ const ITEM = /^(\s*)(?:[-*+]|(\d{1,9})[.)])\s+(.*)$/;
 const FENCE = /^\s*(```|~~~)/;
 const HEADING = /^(#{1,6})\s+(.*?)\s*#*$/;
 const RULE = /^\s*(?:-\s*){3,}$|^\s*(?:\*\s*){3,}$|^\s*(?:_\s*){3,}$/;
+
+/** A table row's cells. `\|` is a bar that doesn't end one. */
+function cells(line: string): string[] {
+	const parts = line.trim().replace(/^\|/, '').split(/(?<!\\)\|/);
+	if (parts.length > 1 && parts.at(-1)?.trim() === '') parts.pop();
+	return parts.map((part) => part.trim().replaceAll('\\|', '|'));
+}
+
+/** A row with bars, over a rule (`|---|:--:|`) with as many columns. */
+function startsTable(lines: string[], i: number): boolean {
+	const rule = lines[i + 1];
+	if (!lines[i].includes('|') || !rule?.includes('|')) return false;
+	const marks = cells(rule);
+	return marks.every((mark) => /^:?-+:?$/.test(mark)) && cells(lines[i]).length === marks.length;
+}
 
 const indentOf = (line: string) => line.length - line.trimStart().length;
 
@@ -98,8 +114,18 @@ function blocks(lines: string[], depth: number): Block[] {
 			out.push({ kind: 'list', ordered, start: Number(first[2] ?? 1), items: items.map((body) => blocks(body, depth + 1)) });
 			continue;
 		}
+		if (startsTable(lines, i)) {
+			const head = cells(line);
+			const rows: Inline[][][] = [];
+			for (i += 2; i < lines.length && lines[i].includes('|'); i++) {
+				const row = cells(lines[i]);
+				rows.push(head.map((_, column) => inline(row[column] ?? '')));
+			}
+			out.push({ kind: 'table', head: head.map((cell) => inline(cell)), rows });
+			continue;
+		}
 		const body = [line.trimStart()];
-		for (i++; i < lines.length && lines[i].trim() !== '' && !startsBlock(lines[i]); i++) body.push(lines[i].trimStart());
+		for (i++; i < lines.length && lines[i].trim() !== '' && !startsBlock(lines[i]) && !startsTable(lines, i); i++) body.push(lines[i].trimStart());
 		out.push({ kind: 'para', children: inline(body.join('\n')) });
 	}
 	return out;

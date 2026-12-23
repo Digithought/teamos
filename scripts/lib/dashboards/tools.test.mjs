@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { makeTeam } from './fixture.mjs';
+import { PANEL_PROPS } from './schema.mjs';
 
 const SERVER = join(fileURLToPath(import.meta.url), '../../messaging/mcp-server.mjs');
 
@@ -68,6 +69,43 @@ test('a mistake is refused with what to fix, and nothing is written', async (t) 
 	assert.match((await ada.call('set_panel', { id: 'x', type: 'links', items: [{ label: 'a', url: 'javascript:1' }] })).refused, /items\[0\]\.url/);
 	assert.match((await ada.call('set_dashboard', { status: 'fine' })).refused, /status must be one of ok, watch, trouble/);
 	assert.equal(JSON.parse((await ada.call('get_dashboard')).text).exists, false);
+});
+
+test('set_panel names every panel prop with its type, so a client sends each as what it is', async (t) => {
+	const { teamDir } = await makeTeam(t);
+	const tool = (await toolsFor(t, teamDir, 'Ada').list()).find((x) => x.name === 'set_panel');
+	const props = tool.inputSchema.properties;
+	assert.deepEqual(PANEL_PROPS.filter((name) => !props[name]?.type), []);
+	assert.equal(tool.inputSchema.additionalProperties, true);
+});
+
+test('props a client sent as text are saved as the list, binding or number they say', async (t) => {
+	const { teamDir } = await makeTeam(t);
+	const ada = toolsFor(t, teamDir, 'Ada');
+	const saved = async (id) => JSON.parse(await readFile(join(teamDir, `members/Ada/dashboard/panels/${id}.json`), 'utf-8'));
+	const sendAsText = async (panel) => {
+		const asText = Object.entries(panel).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]);
+		assert.equal((await ada.call('set_panel', Object.fromEntries(asText))).text, `Added panel ${panel.id}`);
+		const { id, ...rest } = panel;
+		assert.deepEqual(await saved(id), rest);
+	};
+	await sendAsText({ id: 'meter', type: 'meter', items: { $feed: 'usage', path: 'accounts' }, warnAt: 60, status: { $worst: ['usage'] } });
+	await sendAsText({ id: 'list', type: 'list', title: { $feed: 'usage', path: 'name' }, items: ['one', { title: 'two' }] });
+	await sendAsText({ id: 'own', type: 'custom:map', feeds: ['usage'], height: 200, points: [[1, 2]], zoom: { min: 1 } });
+
+	// Text stays text, even when it would parse.
+	const words = { type: 'project', title: '2026', summary: '[1, 2]', next: 'true' };
+	await ada.call('set_panel', { id: 'words', ...words });
+	assert.deepEqual(await saved('words'), words);
+	await ada.call('set_panel', { id: 'own', type: 'custom:map', zip: '84101' });
+	assert.equal((await saved('own')).zip, '84101');
+
+	assert.match((await ada.call('set_panel', { id: 'x', type: 'list', items: '[{"note":"n"}]' })).refused, /items\[0\]\.title is required/);
+	const layout = [{ panels: ['meter'] }];
+	const headline = { $feed: 'usage', path: 'headline' };
+	await ada.call('set_dashboard', { layout: JSON.stringify(layout), headline: JSON.stringify(headline) });
+	const main = JSON.parse(await readFile(join(teamDir, 'members/Ada/dashboard/dashboard.json'), 'utf-8'));
+	assert.deepEqual([main.layout, main.headline], [layout, headline]);
 });
 
 test("nobody writes another member's dashboard, the clerk included", async (t) => {

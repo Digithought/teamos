@@ -4,6 +4,7 @@ import { api } from '../lib/api.js';
 import { identity } from '../lib/identity.svelte.js';
 import { chatAbout } from '../lib/tasks.svelte.js';
 import { PRIORITIES, type MemberSummary, type Priority, type TodoItem } from '../lib/types.js';
+import Markdown from './dashboard/Markdown.svelte';
 
 /**
  * One item on a member's list, the same on My tasks and on every Todos tab.
@@ -122,7 +123,7 @@ function shortDate(iso: string): string {
 	{/if}
 
 	{#if text}
-		<div class="text" class:clamped={isLong && !expanded}>{text}</div>
+		<div class="text" class:clamped={isLong && !expanded}><Markdown {text} /></div>
 		{#if isLong}
 			<button class="more" onclick={() => (expanded = !expanded)}>{expanded ? 'Show less' : 'Show all'}</button>
 		{/if}
@@ -229,19 +230,16 @@ function shortDate(iso: string): string {
 	.tag.blocked { background: var(--danger-subtle); color: var(--danger); }
 	.meta { display: flex; gap: 0.6rem; font-size: 0.75rem; color: var(--text-muted); }
 	.text {
-		font-size: 0.82rem;
-		line-height: 1.55;
 		color: var(--text-muted);
 		margin-top: 0.25rem;
-		white-space: pre-wrap;
-		overflow-wrap: anywhere;
 	}
+	.text :global(.md) { font-size: 0.82rem; line-height: 1.55; }
+	/* A line break an agent typed is meant as one. */
+	.text :global(p) { white-space: pre-line; }
 	.text.clamped {
-		display: -webkit-box;
-		-webkit-box-orient: vertical;
-		-webkit-line-clamp: 4;
-		line-clamp: 4;
+		max-height: 6.4rem;
 		overflow: hidden;
+		mask-image: linear-gradient(#000 60%, transparent);
 	}
 	.more { font-size: 0.75rem; font-weight: 600; color: var(--primary); padding: 0.15rem 0; }
 	.default {

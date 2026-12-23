@@ -32,6 +32,15 @@ const tree = $derived(parseMarkdown(text));
 			{:else}
 				<ul>{#each node.items as item}<li>{@render blocks(item, true)}</li>{/each}</ul>
 			{/if}
+		{:else if node.kind === 'table'}
+			<div class="scroll">
+				<table>
+					<thead><tr>{#each node.head as cell}<th>{@render inlines(cell)}</th>{/each}</tr></thead>
+					<tbody>
+						{#each node.rows as row}<tr>{#each row as cell}<td>{@render inlines(cell)}</td>{/each}</tr>{/each}
+					</tbody>
+				</table>
+			</div>
 		{:else}<hr />{/if}
 	{/each}
 {/snippet}
@@ -50,5 +59,9 @@ const tree = $derived(parseMarkdown(text));
 	pre { background: var(--bg); border-radius: var(--radius); padding: 0.6rem 0.75rem; overflow-x: auto; overflow-wrap: normal; line-height: 1.45; }
 	pre code { background: none; padding: 0; font-size: 0.8rem; }
 	blockquote { border-left: 3px solid var(--border); padding-left: 0.75rem; color: var(--text-muted); }
+	.scroll { overflow-x: auto; }
+	table { border-collapse: collapse; overflow-wrap: normal; }
+	th, td { text-align: left; vertical-align: top; padding: 0.25rem 0.75rem 0.25rem 0; border-bottom: 1px solid var(--border); }
+	th { font-weight: 650; }
 	hr { border: none; border-top: 1px solid var(--border); }
 </style>

@@ -13,7 +13,7 @@ The rules for what belongs on yours are in `teamos/agent-rules/dashboard.md`. Th
 - `set_panel({ id, type, title?, ...props })` adds a panel, or replaces the one with that id. A new id joins the last section.
 - `remove_panel({ id })` removes a panel and its place in the layout.
 
-Panels are checked before they are saved, and a refusal says what to fix. Feeds and components are ordinary files that you write yourself, under `team/members/<you>/dashboard/`.
+Panels are checked before they are saved, and a refusal says what to fix. A custom component's own number or true/false prop may arrive as text, so have the component convert it. Feeds and components are ordinary files that you write yourself, under `team/members/<you>/dashboard/`.
 
 ## Files
 

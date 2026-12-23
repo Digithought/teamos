@@ -33,7 +33,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { loadConfig } from '../config.mjs';
-import { PANEL_TYPES } from '../dashboards/schema.mjs';
+import { CHART_KINDS, ITEM_STATUSES, PANEL_TYPES, readSentDashboard, readSentPanel } from '../dashboards/schema.mjs';
 import * as dashboards from '../dashboards/store.mjs';
 import { EFFORT_LEVELS } from '../effort.mjs';
 import { FileScheduleAdapter } from '../schedule/file.mjs';
@@ -256,6 +256,43 @@ const AS_PROP = {
 	type: 'string',
 	description: 'Your own member name. Omit it: it defaults to you. Only an interactive session with no fixed identity needs it.',
 };
+
+/**
+ * Every panel prop, with its type. A prop left out of the schema reaches the
+ * server as text, whatever the member meant, so a new one is added here too
+ * (tools.test.mjs checks). `object` is there for a binding to a feed.
+ */
+const PANEL_PROP_SCHEMAS = (() => {
+	const words = (description) => ({ type: ['string', 'object'], description });
+	const list = (description) => ({ type: ['array', 'object'], description });
+	const number = (description) => ({ type: ['number', 'object'], description });
+	return {
+		title: words('Shown above the panel'),
+		note: words('A line under the title'),
+		status: words(`${ITEM_STATUSES.join(', ')}; or { "$worst": ["feed", …] }`),
+		badge: { type: ['string', 'number', 'object'], description: 'A count beside the title' },
+		width: { type: 'string', enum: ['full', 'normal'] },
+		feed: { type: 'string', description: 'A feed whose output supplies the props' },
+		items: list('stats, meter, projects, list, timeline, links: the entries'),
+		columns: list('table: the columns'),
+		rows: list('table: the rows'),
+		empty: words('list, table, timeline: what to say when there is nothing'),
+		kind: { type: 'string', description: `chart: ${CHART_KINDS.join(', ')}` },
+		series: list('chart: [{ "name", "values": [1, 2, …] }]'),
+		x: list('chart: the labels along the bottom'),
+		unit: words('meter, chart: e.g. "%"'),
+		max: number('meter: the full value'),
+		warnAt: number('meter: the value that turns it to watch'),
+		troubleAt: number('meter: the value that turns it to trouble'),
+		stage: words('project: a few words, e.g. "In review"'),
+		summary: words('project: one or two plain sentences'),
+		next: words('project: the next step'),
+		refs: list('project: [{ "label", "url" }]'),
+		text: words('markdown: the text'),
+		feeds: { type: 'array', items: { type: 'string' }, description: 'custom: the feeds the component reads' },
+		height: { type: 'number', description: 'custom: height in pixels' },
+	};
+})();
 
 const BASE_TOOLS = [
 	{
@@ -755,7 +792,7 @@ const BASE_TOOLS = [
 	{
 		name: 'set_panel',
 		description:
-			'Add a panel to your dashboard, or replace the one with this id. Everything beside `id` is the panel itself, with the props of its `type`: see teamos/docs/dashboards.md. A new id joins the last section. Checked before it is saved; a refusal says what to fix.',
+			'Add a panel to your dashboard, or replace the one with this id. Everything beside `id` is the panel itself, with the props of its `type`: see teamos/docs/dashboards.md. A prop that takes a list, number or status may be a binding to a feed instead: { "$feed": "name", "path"?: "a.b", "map"?: {…} }. A new id joins the last section. Checked before it is saved; a refusal says what to fix.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -764,7 +801,7 @@ const BASE_TOOLS = [
 					type: 'string',
 					description: `One of ${Object.keys(PANEL_TYPES).join(', ')}, or "custom:<component>"`,
 				},
-				title: { description: 'Shown above the panel' },
+				...PANEL_PROP_SCHEMAS,
 			},
 			required: ['id', 'type'],
 			additionalProperties: true,
@@ -1020,14 +1057,14 @@ async function handleToolCall(name, args) {
 		case 'get_dashboard':
 			return textResult(await dashboards.getDashboard(teamDir, resolveMember(args)));
 		case 'set_dashboard': {
-			const { missing } = await dashboards.setDashboard(teamDir, resolveMember(args), args);
+			const { missing } = await dashboards.setDashboard(teamDir, resolveMember(args), readSentDashboard(args));
 			return textResult(
 				missing.length > 0 ? `Saved. The layout names panels that don't exist yet: ${missing.join(', ')}` : 'Saved',
 			);
 		}
 		case 'set_panel': {
 			const { member: _member, ...panel } = args;
-			const { added } = await dashboards.setPanel(teamDir, resolveMember(args), panel);
+			const { added } = await dashboards.setPanel(teamDir, resolveMember(args), { ...readSentPanel(panel), id: panel.id });
 			return textResult(`${added ? 'Added' : 'Replaced'} panel ${panel.id}`);
 		}
 		case 'remove_panel': {
