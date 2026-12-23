@@ -68,11 +68,11 @@ An item's `status` below takes the same five words, and dates are ISO. A `url` m
 ] }
 ```
 
-**meter**: how much of something is used. Items take `label`, `value`, and optionally `max` (100 if left out), `unit`, `note`, `resets` (a date), `status`, `warnAt` and `troubleAt`. The panel can set `max`, `unit`, `warnAt` and `troubleAt` for all of them.
+**meter**: how much of something is used. Items take `label`, `value`, and optionally `detail` (who or what it is, shown under the label), `pace` (where it is heading, in a few words, shown above the middle of the bar), `max` (100 if left out), `unit`, `note`, `resets` (a date, shown in the reader's own time zone with how long until then), `status`, `warnAt` and `troubleAt`. The panel can set `max`, `unit`, `warnAt` and `troubleAt` for all of them.
 
 ```json
 { "type": "meter", "title": "Weekly use", "unit": "%", "warnAt": 80, "troubleAt": 95, "items": [
-	{ "label": "acct1", "value": 62, "resets": "2026-12-24T09:00:00Z", "note": "runners" },
+	{ "label": "acct1", "detail": "builds@example.com", "value": 62, "pace": "on pace for 91%", "resets": "2026-12-24T09:00:00Z", "note": "runners" },
 	{ "label": "acct2", "value": 88, "resets": "2026-12-26T17:00:00Z" }
 ] }
 ```
@@ -180,7 +180,7 @@ Any prop can be a **binding**:
 ```json
 { "type": "meter", "title": "Weekly use", "unit": "%", "items": {
 	"$feed": "usage", "path": "accounts",
-	"map": { "label": "account", "value": "usedPct", "resets": "resetsAt", "note": ["usedBy", "note"] }
+	"map": { "label": "account", "detail": "email", "value": "usedPct", "resets": "resetsAt", "note": ["usedBy", "note"] }
 } }
 ```
 

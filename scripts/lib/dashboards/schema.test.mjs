@@ -20,7 +20,7 @@ const feeds = (data) => (name) => (Object.hasOwn(data, name) ? data[name] : unde
 test('one good panel of each type passes', () => {
 	const good = [
 		{ type: 'stats', items: [{ label: 'Open', value: 3, delta: '-2', status: 'ok', trend: [1, 2, 3] }] },
-		{ type: 'meter', unit: '%', max: 100, warnAt: 80, items: [{ label: 'acct1', value: 27, resets: '2026-12-26T16:00:00-07:00' }] },
+		{ type: 'meter', unit: '%', max: 100, warnAt: 80, items: [{ label: 'acct1', detail: 'one@example.com', value: 27, pace: 'on pace for 62%', resets: '2026-12-26T16:00:00-07:00' }] },
 		{ type: 'project', title: 'Editor', status: 'watch', summary: 's', next: 'n', refs: [{ label: 'PR', url: 'https://example.com' }] },
 		{ type: 'projects', items: [{ title: 'Editor', status: 'done' }] },
 		{ type: 'list', items: ['plain', { title: 'row', tag: 'PR', age: '4 days', url: '#/member/Ada' }], empty: 'Nothing waiting' },
@@ -45,6 +45,7 @@ test('mistakes are named where they are', () => {
 	says({ type: 'stats', items: 3 }, /items must be a list/);
 	says({ type: 'stats', items: [{ label: 'a', vlaue: 1 }] }, /items\[0\]\.value is required[\s\S]*vlaue is not a known field/);
 	says({ type: 'meter', items: [{ label: 'a', value: '12' }] }, /items\[0\]\.value must be a number/);
+	says({ type: 'meter', items: [{ label: 'a', value: 1, detail: 3, pace: 'x'.repeat(61) }] }, /items\[0\]\.detail must be text[\s\S]*items\[0\]\.pace /);
 	says({ type: 'project', title: 'x', status: 'green' }, /status must be one of/);
 	says({ type: 'list', items: [], feed: '../x' }, /must name a feed/);
 	says({ type: 'list', items: { $feed: 'a/b' } }, /\$feed must name a feed/);

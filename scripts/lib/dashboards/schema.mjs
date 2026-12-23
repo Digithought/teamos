@@ -324,7 +324,16 @@ export const PANEL_TYPES = {
 			items: listOf(
 				shape(
 					{ label: text(80), value: number },
-					{ max: number, unit: text(20), note: text(200), resets: date, status: oneOf(ITEM_STATUSES), ...THRESHOLDS },
+					{
+						detail: text(200),
+						pace: text(60),
+						max: number,
+						unit: text(20),
+						note: text(200),
+						resets: date,
+						status: oneOf(ITEM_STATUSES),
+						...THRESHOLDS,
+					},
 				),
 				{ max: 40 },
 			),

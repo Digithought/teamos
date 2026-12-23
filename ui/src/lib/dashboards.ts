@@ -82,6 +82,14 @@ export function span(ms: number): string {
 	return `${Math.floor(s / 86400)} d`;
 }
 
+/** A wait in its two largest units, for when one is too coarse: "3d 15h", "15h 20m", "20m". The last minute counts as one. */
+export function countdown(ms: number): string {
+	const m = Math.max(1, Math.ceil(ms / 60_000));
+	const [d, h] = [Math.floor(m / 1440), Math.floor(m / 60) % 24];
+	const parts = d ? [`${d}d`, h && `${h}h`] : [h && `${h}h`, m % 60 && `${m % 60}m`];
+	return parts.filter(Boolean).join(' ');
+}
+
 /** "3 h ago", or "in 3 h" for a time to come. */
 export function ago(iso: string, now: number): string {
 	const ms = now - Date.parse(iso);

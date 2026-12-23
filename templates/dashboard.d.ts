@@ -101,12 +101,16 @@ export interface Thresholds {
 
 export interface MeterItem extends Thresholds {
 	label: string;
+	/** Who or what it is, e.g. an account's email address. Shown under the label. */
+	detail?: string;
 	value: number;
+	/** Where it is heading, in a few words: "on pace for 62%". Shown above the middle of the bar. */
+	pace?: string;
 	/** Defaults to 100. */
 	max?: number;
 	unit?: string;
 	note?: string;
-	/** ISO date the count starts again. */
+	/** ISO date the count starts again. Shown in the reader's own time zone, with how long until then. */
 	resets?: string;
 	status?: ItemStatus;
 }
