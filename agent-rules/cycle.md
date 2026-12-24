@@ -62,12 +62,14 @@ Your open todos are already listed in the cycle prompt under "Your TODOs". Every
 
 **Tools:**
 - `list_todos()` — Fetch every open todo (priority order, blocked last). The cycle prompt already includes your todos; call this when you want a fresh view after several mutations.
-- `add_todo({ title, priority, description?, notes?, projectCode?, status? })` — Create a new todo at the given priority. Returns `{ id }`.
-- `update_todo(id, { title?, description?, priority?, notes?, projectCode?, status? })` — Partial update. Pass `status: "blocked"` to block, `status: null` to unblock. Use this to demote priorities, record progress in `notes`, or block/unblock.
+- `add_todo({ title, priority, description?, notes?, projectCode?, status?, mainLoop? })` — Create a new todo at the given priority. Returns `{ id }`.
+- `update_todo(id, { title?, description?, priority?, notes?, projectCode?, status?, mainLoop? })` — Partial update. Pass `status: "blocked"` to block, `status: null` to unblock. Use this to demote priorities, record progress in `notes`, or block/unblock.
 - `complete_todo(id, { answer? })` — Remove a todo from your list. There is no "done" state; completion means deletion. If you need to record what was finished, write it in `state.md` or a message. When the item has a `from`, someone is waiting: `answer` is required and is sent to them, so don't send a message as well.
-- `assign_todo({ member, title, priority, description?, messageId?, default?, defaultBy?, urgent?, projectCode? })` — Put a task on someone else's list. Returns `{ id }`.
+- `assign_todo({ member, title, priority, description?, messageId?, default?, defaultBy?, urgent?, projectCode?, mainLoop? })` — Put a task on someone else's list. Returns `{ id }`.
 - `list_assigned_todos()` — What you have asked of others that is still open, overdue ones marked.
 - `close_assigned_todo({ member, id, outcome, note? })` — Close a task you assigned: `answered`, `default-applied` or `withdrawn`.
+
+**`mainLoop: true` is for work that needs a browser, a test suite, a build or a dev server.** Some cycles run in a *lane*, beside the main loop, where those aren't allowed; the prompt says so when yours does. Set it on such a todo or event, your own or one you assign, and lanes leave it to the main loop. If you are in a lane and meet an unmarked one, mark it and move on; don't set it to blocked.
 
 ### Asking someone for something
 
@@ -91,8 +93,8 @@ Your due and upcoming events are already listed in the cycle prompt under "Due E
 
 **Tools:**
 - `list_events()` — Fetch every event on your schedule (sorted by time, each tagged with `isDue`). The cycle prompt already includes due and upcoming events; call this for a fresh view after mutations.
-- `add_event({ title, time, description?, recurrence?, projectCode?, onTime? })` — Create a new event. For recurring events, `time` is the first occurrence. `recurrence` is `{ frequency: "daily"|"weekly"|"monthly", interval: <positive int>, endDate?: <ISO-8601> }`. Returns `{ id }`.
-- `update_event(id, patch)` — Partial update of `title`, `description`, `time`, `recurrence`, `projectCode`, or `onTime`. Setting `recurrence: null` converts a recurring event into a one-time event at its current `time`.
+- `add_event({ title, time, description?, recurrence?, projectCode?, onTime?, mainLoop? })` — Create a new event. For recurring events, `time` is the first occurrence. `recurrence` is `{ frequency: "daily"|"weekly"|"monthly", interval: <positive int>, endDate?: <ISO-8601> }`. Returns `{ id }`.
+- `update_event(id, patch)` — Partial update of `title`, `description`, `time`, `recurrence`, `projectCode`, `onTime`, or `mainLoop`. Setting `recurrence: null` converts a recurring event into a one-time event at its current `time`.
 - `remove_event(id)` — Delete an event entirely (cancels all future occurrences of a recurring event). Use this only for real cancellations — for fired one-time events the runner already removes them.
 
 **`onTime: true` is for a step that a late start would spoil.** A due event normally waits for your turn, which can be hours later. Marked `onTime`, it runs you next, as soon as the member running then finishes. Use it for a release window or a measurement tied to a deploy, never for a check-in or a review: every use puts everyone else back.

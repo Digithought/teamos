@@ -159,6 +159,7 @@ interface ScheduleEvent {
 	projectCode?: string;
 	effort?: string;
 	onTime?: boolean;
+	mainLoop?: boolean;
 	isDue?: boolean;
 }
 
@@ -174,6 +175,7 @@ interface ScheduleAdapter {
 			projectCode?: string;
 			effort?: string;
 			onTime?: boolean;
+			mainLoop?: boolean;
 		},
 	): Promise<{ id: string }>;
 	updateEvent(
@@ -187,6 +189,7 @@ interface ScheduleAdapter {
 			projectCode?: string;
 			effort?: string | null;
 			onTime?: boolean;
+			mainLoop?: boolean;
 		},
 	): Promise<void>;
 	removeEvent(member: string, id: string): Promise<void>;

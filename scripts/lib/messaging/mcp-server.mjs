@@ -238,6 +238,13 @@ const EFFORT_PATCH_PROP = {
 	enum: [...EFFORT_LEVELS, null],
 	description: `${EFFORT_DESCRIPTION} Pass null to clear it.`,
 };
+// Work a lane can't do — see lane.mjs.
+const MAIN_LOOP_PROP = {
+	type: 'boolean',
+	description:
+		'Only the main loop can do this: set it when the work needs a browser, a test suite, a build or a dev server. A lane (a lighter runner beside the main loop) then leaves it alone. Leave it out otherwise.',
+};
+const MAIN_LOOP_PATCH_PROP = { type: 'boolean', description: `${MAIN_LOOP_PROP.description} Pass false to clear it.` };
 const MESSAGE_EFFORT_PROP = {
 	type: 'string',
 	enum: EFFORT_LEVELS,
@@ -445,6 +452,7 @@ const BASE_TOOLS = [
 				projectCode: { type: 'string', description: 'Optional project tag' },
 				status: { type: 'string', enum: ['blocked'], description: 'Rare — usually added unblocked and blocked later' },
 				effort: EFFORT_PROP,
+				mainLoop: MAIN_LOOP_PROP,
 			},
 			required: ['title', 'priority'],
 		},
@@ -452,7 +460,7 @@ const BASE_TOOLS = [
 	{
 		name: 'update_todo',
 		description:
-			'Partial update of a todo. Only supplied fields change. On an item someone assigned to you (`from`) you may change priority, status, notes and effort, not what was asked. Use this to demote a priority, record progress in notes, or block/unblock an item. Pass status: "blocked" to mark blocked, status: null to clear it.',
+			'Partial update of a todo. Only supplied fields change. On an item someone assigned to you (`from`) you may change priority, status, notes, effort and mainLoop, not what was asked. Use this to demote a priority, record progress in notes, or block/unblock an item. Pass status: "blocked" to mark blocked, status: null to clear it.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -464,6 +472,7 @@ const BASE_TOOLS = [
 				projectCode: { type: 'string' },
 				status: { type: ['string', 'null'], enum: ['blocked', null], description: 'Set to "blocked" or null to clear' },
 				effort: EFFORT_PATCH_PROP,
+				mainLoop: MAIN_LOOP_PATCH_PROP,
 			},
 			required: ['id'],
 		},
@@ -519,6 +528,7 @@ const BASE_TOOLS = [
 						"Human members only: pages their phone. Set it only when the fix needs something only they can do or approve AND waiting until they next look at their tasks would cause real harm (outage, money, security, data loss, launch-day breakage). Otherwise leave it out.",
 				},
 				projectCode: { type: 'string', description: 'Optional project tag' },
+				mainLoop: MAIN_LOOP_PROP,
 			},
 			required: ['member', 'title', 'priority'],
 		},
@@ -578,6 +588,7 @@ const BASE_TOOLS = [
 					description:
 						'Run you next once this is due, ahead of every member waiting, instead of when your turn comes (which can be hours later). Only for a step a late start would spoil: a release window, a measurement tied to a deploy. Leave it out otherwise: each use puts everyone else back.',
 				},
+				mainLoop: MAIN_LOOP_PROP,
 			},
 			required: ['title', 'time'],
 		},
@@ -611,6 +622,7 @@ const BASE_TOOLS = [
 				projectCode: { type: 'string' },
 				effort: EFFORT_PATCH_PROP,
 				onTime: { type: 'boolean', description: 'Mark the event to run on time (see add_event), or false to clear the mark.' },
+				mainLoop: MAIN_LOOP_PATCH_PROP,
 			},
 			required: ['id'],
 		},
@@ -916,7 +928,7 @@ async function handleToolCall(name, args) {
 			return textResult(await tasks.listTodos(resolveMember(args)));
 
 		case 'add_todo': {
-			const { title, priority, description, notes, projectCode, status, effort } = args;
+			const { title, priority, description, notes, projectCode, status, effort, mainLoop } = args;
 			const { id } = await tasks.addTodo(resolveMember(args), {
 				title,
 				priority,
@@ -925,6 +937,7 @@ async function handleToolCall(name, args) {
 				projectCode,
 				status,
 				effort,
+				mainLoop,
 			});
 			return textResult({ id });
 		}
@@ -946,7 +959,7 @@ async function handleToolCall(name, args) {
 		}
 
 		case 'assign_todo': {
-			const { member, title, priority, description, messageId, defaultBy, urgent, projectCode } = args;
+			const { member, title, priority, description, messageId, defaultBy, urgent, projectCode, mainLoop } = args;
 			const { id } = await tasks.assignTodo(await resolveAsker(args), {
 				member,
 				title,
@@ -957,6 +970,7 @@ async function handleToolCall(name, args) {
 				defaultBy,
 				urgent,
 				projectCode,
+				mainLoop,
 			});
 			return textResult({ id, member });
 		}
@@ -974,7 +988,7 @@ async function handleToolCall(name, args) {
 			return textResult(await schedule.listEvents(resolveMember(args)));
 
 		case 'add_event': {
-			const { title, time, description, recurrence, projectCode, effort, onTime } = args;
+			const { title, time, description, recurrence, projectCode, effort, onTime, mainLoop } = args;
 			const { id } = await schedule.addEvent(resolveMember(args), {
 				title,
 				time,
@@ -983,6 +997,7 @@ async function handleToolCall(name, args) {
 				projectCode,
 				effort,
 				onTime,
+				mainLoop,
 			});
 			return textResult({ id });
 		}

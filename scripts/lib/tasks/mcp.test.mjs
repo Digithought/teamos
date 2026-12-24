@@ -130,3 +130,19 @@ test('a task that is not yet due is shown as waiting but wakes nobody', async ()
 		assert.match((await buildCyclePrompt({ name: 'Ada' }, 'today', dir, adapters)).prompt, /Nate: Drop the legacy importer\?/);
 	});
 });
+
+test('mainLoop goes through add, update and assign, and the owner of an assigned item may change it', async () => {
+	await withTeam(async ({ dir, tasks }) => {
+		const { id } = JSON.parse(ok(await callTool(dir, BO, 'add_todo', { title: 'Click through', priority: 'today', mainLoop: true })));
+		ok(await callTool(dir, BO, 'update_todo', { id, notes: 'half done' }));
+		assert.equal((await tasks.listTodos('Bo'))[0].mainLoop, true, 'an update that leaves it out leaves it');
+		ok(await callTool(dir, BO, 'update_todo', { id, mainLoop: false }));
+		assert.equal('mainLoop' in (await tasks.listTodos('Bo'))[0], false);
+		refused(await callTool(dir, BO, 'update_todo', { id, mainLoop: 'yes' }), /true or false/);
+		ok(await callTool(dir, BO, 'complete_todo', { id }));
+
+		const asked = JSON.parse(ok(await callTool(dir, ADA, 'assign_todo', { member: 'Bo', title: 'Run it', priority: 'today', description: 'All.', mainLoop: true })));
+		assert.equal((await tasks.listTodos('Bo'))[0].mainLoop, true);
+		ok(await callTool(dir, BO, 'update_todo', { id: asked.id, mainLoop: false }));
+	});
+});

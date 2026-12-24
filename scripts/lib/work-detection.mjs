@@ -1,9 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { cycleEffort, highestEffort, memberSettings } from './effort.mjs';
+import { isMainLoopsTurn } from './lane.mjs';
 import { hasUnseenMemos } from './memos.mjs';
 import { PRIORITY_ORDER } from './scheduler.mjs';
-import { pathExists } from './util.mjs';
+import { matchesMainLoop, pathExists } from './util.mjs';
 
 // ─── Member discovery ──────────────────────────────────────────────────────────
 
@@ -43,8 +44,13 @@ export function inboxPriority(summary, member) {
  *   `schedule`, `triggers`, `watches`. Each is optional; `adapters.tasks`, when
  *   provided, checks todos through the adapter contract (`hasActionableTodos`)
  *   instead of reading todo.json directly.
+ * @param {{ lane?: unknown }} [options] — `lane`: set when a lane asks. Items
+ *   marked `mainLoop` are no work for it, and a member whose turn it is in the
+ *   main loop has none (lane.mjs).
  */
-export async function memberHasWork(memberName, priority, teamDir, adapters = {}) {
+export async function memberHasWork(memberName, priority, teamDir, adapters = {}, { lane } = {}) {
+	if (lane && (await isMainLoopsTurn(teamDir, memberName, adapters))) return false;
+	const only = lane ? { mainLoop: false } : {};
 	const memberDir = join(teamDir, 'members', memberName);
 	const priorityIdx = PRIORITY_ORDER.indexOf(priority);
 
@@ -66,14 +72,15 @@ export async function memberHasWork(memberName, priority, teamDir, adapters = {}
 
 	// Check todos at this priority or higher
 	if (adapters.tasks) {
-		if (await adapters.tasks.hasActionableTodos(memberName, priority)) return true;
+		if (await adapters.tasks.hasActionableTodos(memberName, priority, only)) return true;
 	} else {
 		const todoPath = join(memberDir, 'todo.json');
 		if (await pathExists(todoPath)) {
 			try {
 				const todos = JSON.parse(await readFile(todoPath, 'utf-8'));
-				if (todos.items.some((t) => t.status !== 'blocked' && PRIORITY_ORDER.indexOf(t.priority) <= priorityIdx))
-					return true;
+				const isWork = (t) =>
+					t.status !== 'blocked' && PRIORITY_ORDER.indexOf(t.priority) <= priorityIdx && matchesMainLoop(t, only.mainLoop);
+				if (todos.items.some(isWork)) return true;
 			} catch {
 				/* ignore */
 			}
@@ -88,7 +95,7 @@ export async function memberHasWork(memberName, priority, teamDir, adapters = {}
 	// Check schedule for due events — always via adapter so the contract stays
 	// stable across file / calendar backends.
 	if (adapters.schedule) {
-		if (await adapters.schedule.hasDueEvents(memberName, new Date())) return true;
+		if (await adapters.schedule.hasDueEvents(memberName, new Date(), only)) return true;
 	}
 
 	// Check commit triggers — new commits matching a member's subscriptions at
@@ -114,9 +121,11 @@ export async function memberHasWork(memberName, priority, teamDir, adapters = {}
 /**
  * The work items a cycle at `priority` serves — the same sources `memberHasWork` weighs — each as
  * `{ source, effort? }`. `effort` is the item's own override (effort.mjs). An unseen memo carries
- * none, but it still counts: it is work at the member's own effort.
+ * none, but it still counts: it is work at the member's own effort. In a `lane`, items marked
+ * `mainLoop` are left out.
  */
-export async function cycleWorkItems(memberName, priority, teamDir, adapters = {}) {
+export async function cycleWorkItems(memberName, priority, teamDir, adapters = {}, { lane } = {}) {
+	const only = lane ? { mainLoop: false } : {};
 	const ceiling = PRIORITY_ORDER.indexOf(priority);
 	const within = (p) => PRIORITY_ORDER.indexOf(p) <= ceiling;
 	const items = [];
@@ -128,7 +137,8 @@ export async function cycleWorkItems(memberName, priority, teamDir, adapters = {
 	if (adapters.tasks) {
 		// An unreadable list is no reason to skip the rest; the cycle's prompt says it is broken.
 		for (const t of await adapters.tasks.listTodos(memberName).catch(() => [])) {
-			if (t.status !== 'blocked' && within(t.priority)) items.push({ source: `todo "${t.title}"`, effort: t.effort });
+			if (t.status === 'blocked' || !within(t.priority) || !matchesMainLoop(t, only.mainLoop)) continue;
+			items.push({ source: `todo "${t.title}"`, effort: t.effort });
 		}
 		// `effort` on these is the other member's setting, not this one's.
 		if (within(OVERDUE_PRIORITY)) {
@@ -137,7 +147,7 @@ export async function cycleWorkItems(memberName, priority, teamDir, adapters = {
 	}
 	if (adapters.schedule) {
 		for (const e of await adapters.schedule.listEvents(memberName)) {
-			if (e.isDue) items.push({ source: `event "${e.title}"`, effort: e.effort });
+			if (e.isDue && matchesMainLoop(e, only.mainLoop)) items.push({ source: `event "${e.title}"`, effort: e.effort });
 		}
 	}
 	if (adapters.triggers) {
@@ -164,17 +174,17 @@ export async function cycleWorkItems(memberName, priority, teamDir, adapters = {
  * Model and effort for one member's cycle at `priority`: the profile over the run-wide `base`,
  * then the highest effort among the work items. `setBy` names the items that moved the effort.
  */
-export async function resolveCycleSettings(memberName, priority, teamDir, adapters, base) {
+export async function resolveCycleSettings(memberName, priority, teamDir, adapters, base, options) {
 	const member = await memberSettings(teamDir, memberName, base);
-	const items = await cycleWorkItems(memberName, priority, teamDir, adapters);
+	const items = await cycleWorkItems(memberName, priority, teamDir, adapters, options);
 	const { effort, setBy } = cycleEffort(member.effort, items);
 	return { model: member.model, effort, setBy };
 }
 
-export async function getMembersWithWork(members, priority, teamDir, adapters = {}) {
+export async function getMembersWithWork(members, priority, teamDir, adapters = {}, options = {}) {
 	const results = [];
 	for (const member of members) {
-		if (await memberHasWork(member.name, priority, teamDir, adapters)) {
+		if (await memberHasWork(member.name, priority, teamDir, adapters, options)) {
 			results.push(member);
 		}
 	}

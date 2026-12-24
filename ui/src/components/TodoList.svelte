@@ -42,6 +42,7 @@ const canAssign = $derived(ownerIsAi && !!identity.name && identity.name !== own
 let title = $state('');
 let priority = $state<Priority>('today');
 let effort = $state<Effort | ''>('');
+let mainLoop = $state(false);
 let tellMe = $state(false);
 let details = $state('');
 /** An assigned task has to say what is wanted: the member reads it cold, in a later cycle. */
@@ -59,12 +60,14 @@ async function add() {
 			title: title.trim(),
 			priority,
 			effort: ownerIsAi && effort ? effort : undefined,
+			mainLoop: (ownerIsAi && mainLoop) || undefined,
 			from: assigning ? (identity.name ?? undefined) : undefined,
 			description: assigning ? details.trim() : undefined,
 		});
 		title = '';
 		details = '';
 		effort = '';
+		mainLoop = false;
 		await onchanged();
 	} catch (err) {
 		error = err instanceof Error ? err.message : String(err);
@@ -90,6 +93,9 @@ async function add() {
 			<option value="">effort: member's</option>
 			{#each EFFORT_LEVELS as level}<option value={level}>effort: {level}</option>{/each}
 		</select>
+		<label class="tell" title="Needs a browser, a test suite, a build or a dev server: the lanes leave it to the main loop">
+			<input type="checkbox" bind:checked={mainLoop} /> Main loop only
+		</label>
 	{/if}
 	{#if canAssign}
 		<label class="tell" title={`${owner} answers you when it is done`}>

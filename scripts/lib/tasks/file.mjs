@@ -5,6 +5,7 @@ import { lockState } from '../lock.mjs';
 import { FileMessagingAdapter } from '../messaging/file.mjs';
 import { notifyUrgent } from '../messaging/push.mjs';
 import { PRIORITY_ORDER } from '../scheduler.mjs';
+import { matchesMainLoop, optionalFlag } from '../util.mjs';
 import { checkDefault, isOverdue, oneLine } from './deadline.mjs';
 import { membersWithLists, mutateTodos, readTodos } from './store.mjs';
 
@@ -49,6 +50,7 @@ function sanitizeItem(item) {
 	if (typeof item.notes === 'string' && item.notes) out.notes = item.notes;
 	if (typeof item.projectCode === 'string' && item.projectCode) out.projectCode = item.projectCode;
 	if (isEffort(item.effort)) out.effort = item.effort;
+	if (item.mainLoop === true) out.mainLoop = true;
 	for (const key of ['createdAt', 'from', 'messageId', 'default', 'defaultBy']) {
 		if (typeof item[key] === 'string' && item[key]) out[key] = item[key];
 	}
@@ -173,6 +175,7 @@ export class FileTasksAdapter {
 			projectCode: input.projectCode,
 			status: input.status === 'blocked' ? 'blocked' : undefined,
 			effort,
+			mainLoop: optionalFlag(input.mainLoop, 'mainLoop', 'add_todo'),
 			createdAt: new Date().toISOString(),
 		});
 		await mutateTodos(this.teamDir, member, (items) => void items.push(item));
@@ -226,6 +229,8 @@ export class FileTasksAdapter {
 			else fail('update_todo: status must be "blocked" or null');
 		}
 		patchEffort(next, patch.effort, 'update_todo');
+		const mainLoop = optionalFlag(patch.mainLoop, 'mainLoop', 'update_todo');
+		if (mainLoop !== undefined) next.mainLoop = mainLoop || undefined;
 		return next;
 	}
 
@@ -346,6 +351,7 @@ export class FileTasksAdapter {
 			priority,
 			description,
 			projectCode: optionalLine(input.projectCode),
+			mainLoop: optionalFlag(input.mainLoop, 'mainLoop', op),
 			createdAt: new Date().toISOString(),
 			from,
 			messageId,
@@ -428,10 +434,13 @@ export class FileTasksAdapter {
 		});
 	}
 
-	async hasActionableTodos(member, priority) {
+	/** `mainLoop`: count only items with (true) or without (false) that mark. */
+	async hasActionableTodos(member, priority, { mainLoop } = {}) {
 		const items = await readTodos(this.teamDir, member);
 		const ceiling = PRIORITY_ORDER.indexOf(priority);
 		if (ceiling < 0) return false;
-		return items.some((i) => i.status !== 'blocked' && PRIORITY_ORDER.indexOf(i.priority) <= ceiling);
+		return items.some(
+			(i) => i.status !== 'blocked' && PRIORITY_ORDER.indexOf(i.priority) <= ceiling && matchesMainLoop(i, mainLoop),
+		);
 	}
 }

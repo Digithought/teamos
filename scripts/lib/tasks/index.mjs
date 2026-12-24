@@ -8,6 +8,7 @@
  * @property {string} [notes]
  * @property {string} [projectCode]
  * @property {string} [effort]
+ * @property {boolean} [mainLoop] — a lane leaves it to the main loop
  * @property {string} [createdAt]
  * @property {string} [from] — who assigned it and is waiting on the answer; absent on the owner's own items
  * @property {string} [messageId] — the message that explains it
@@ -23,14 +24,14 @@
  *
  * @typedef {Object} TasksAdapter
  * @property {(member: string) => Promise<TodoItem[]>} listTodos
- * @property {(member: string, input: { title: string, priority: string, description?: string, notes?: string, projectCode?: string, status?: 'blocked', effort?: string }) => Promise<{ id: string }>} addTodo
- * @property {(member: string, id: string, patch: { title?: string, description?: string, priority?: string, notes?: string, projectCode?: string, status?: 'blocked' | null, effort?: string | null }) => Promise<void>} updateTodo
+ * @property {(member: string, input: { title: string, priority: string, description?: string, notes?: string, projectCode?: string, status?: 'blocked', effort?: string, mainLoop?: boolean }) => Promise<{ id: string }>} addTodo
+ * @property {(member: string, id: string, patch: { title?: string, description?: string, priority?: string, notes?: string, projectCode?: string, status?: 'blocked' | null, effort?: string | null, mainLoop?: boolean }) => Promise<void>} updateTodo
  * @property {(member: string, id: string) => Promise<void>} removeTodo — an own item only
  * @property {(member: string, id: string, options?: { answer?: string, by?: string }) => Promise<{ messageId?: string }>} completeTodo
- * @property {(from: string, input: { member: string, title: string, priority: string, description?: string, messageId?: string, default?: string, defaultBy?: string, urgent?: boolean, projectCode?: string }) => Promise<{ id: string }>} assignTodo
+ * @property {(from: string, input: { member: string, title: string, priority: string, description?: string, messageId?: string, default?: string, defaultBy?: string, urgent?: boolean, projectCode?: string, mainLoop?: boolean }) => Promise<{ id: string }>} assignTodo
  * @property {(from: string) => Promise<(TodoItem & { member: string, overdue: boolean })[]>} listAssignedTodos
  * @property {(from: string, input: { member: string, id: string, outcome: 'answered'|'default-applied'|'withdrawn', note?: string }) => Promise<{ messageId?: string }>} closeAssignedTodo
- * @property {(member: string, priority: string) => Promise<boolean>} hasActionableTodos
+ * @property {(member: string, priority: string, only?: { mainLoop?: boolean }) => Promise<boolean>} hasActionableTodos
  */
 
 import { FileTasksAdapter } from './file.mjs';

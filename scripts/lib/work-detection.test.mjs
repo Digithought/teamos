@@ -3,10 +3,14 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { buildInboxSection } from './cycle.mjs';
+import { buildCyclePrompt, buildInboxSection } from './cycle.mjs';
+import { isMainLoopsTurn, MAIN_TURN_MS, noteLaneRun } from './lane.mjs';
 import { FileMessagingAdapter } from './messaging/file.mjs';
 import { FileScheduleAdapter } from './schedule/file.mjs';
-import { ensureDailyCheckinEvents, memberHasWork } from './work-detection.mjs';
+import { saveSchedulerState } from './state.mjs';
+import { FileTasksAdapter } from './tasks/file.mjs';
+import { ensureLogsDir } from './util.mjs';
+import { ensureDailyCheckinEvents, memberHasWork, resolveCycleSettings } from './work-detection.mjs';
 
 async function withTeam(fn) {
 	const dir = await mkdtemp(join(tmpdir(), 'teamos-work-'));
@@ -66,5 +70,80 @@ test('inbox prompt lists To-addressed mail before Cc-only mail', async () => {
 		const ccHeading = text.indexOf("Cc'd to you (1)");
 		const copied = text.indexOf('### Copied');
 		assert.ok(direct >= 0 && ccHeading > direct && copied > ccHeading, text);
+	});
+});
+
+// ── Work marked for the main loop ──
+
+const LANE = { lane: { name: 'think', checkout: '/lane', prompt: '' } };
+const PAST = '2026-01-01T00:00:00.000Z';
+
+async function withWork(fn) {
+	await withTeam(async (dir, messaging) => {
+		const adapters = { messaging, tasks: new FileTasksAdapter(dir, { messaging }), schedule: new FileScheduleAdapter(dir) };
+		await fn(dir, adapters);
+	});
+}
+
+test('a lane has no work for a member with only marked items; the main loop does', async () => {
+	await withWork(async (dir, adapters) => {
+		await adapters.tasks.addTodo('alice', { title: 'Click through', priority: 'pressing', mainLoop: true });
+		await adapters.schedule.addEvent('bob', { title: 'Run the suite', time: PAST, mainLoop: true });
+		for (const name of ['alice', 'bob']) {
+			assert.equal(await memberHasWork(name, 'later', dir, adapters, LANE), false, name);
+			assert.equal(await memberHasWork(name, 'pressing', dir, adapters), true, name);
+		}
+		// Without adapters the list is read directly.
+		assert.equal(await memberHasWork('alice', 'later', dir, {}, LANE), false);
+		assert.equal(await memberHasWork('alice', 'later', dir, {}), true);
+	});
+});
+
+test('a lane runs a member with other work too, and its prompt and effort leave the marked items out', async () => {
+	await withWork(async (dir, adapters) => {
+		await adapters.tasks.addTodo('alice', { title: 'Click through', description: 'Open the page', priority: 'today', mainLoop: true, effort: 'max' });
+		await adapters.tasks.addTodo('alice', { title: 'Write it up', priority: 'today' });
+		await adapters.schedule.addEvent('alice', { title: 'Run the suite', description: 'Every last test', time: PAST, mainLoop: true });
+		assert.equal(await memberHasWork('alice', 'today', dir, adapters, LANE), true);
+
+		const base = { model: 'opus', effort: 'medium' };
+		assert.equal((await resolveCycleSettings('alice', 'today', dir, adapters, base, LANE)).effort, 'medium');
+		assert.equal((await resolveCycleSettings('alice', 'today', dir, adapters, base)).effort, 'max');
+
+		const alice = { name: 'alice', title: 'A' };
+		const inLane = (await buildCyclePrompt(alice, 'today', dir, adapters, LANE.lane)).prompt;
+		assert.match(inLane, /\[today\] Write it up[^]*Not for this cycle:\n- Click through[^]*Not for this cycle:\n- Run the suite/);
+		assert.doesNotMatch(inLane, /Open the page|Every last test/);
+		const inMain = (await buildCyclePrompt(alice, 'today', dir, adapters)).prompt;
+		assert.match(inMain, /\[main loop\] Click through[^]*Open the page[^]*\[main loop\][^]*Every last test/);
+		assert.doesNotMatch(inMain, /Not for this cycle/);
+	});
+});
+
+test("after a lane run, lanes leave a member with due marked work to the main loop, for a while", async () => {
+	await withWork(async (dir, adapters) => {
+		const now = Date.now();
+		const turn = (name, at) => isMainLoopsTurn(dir, name, adapters, at);
+		for (const name of ['alice', 'bob']) await adapters.tasks.addTodo(name, { title: 'Write', priority: 'today' });
+		const { id } = await adapters.tasks.addTodo('alice', { title: 'Click', priority: 'today', mainLoop: true });
+		assert.equal(await turn('alice', now), false, 'no lane has just run them');
+		await noteLaneRun(dir, 'alice', now);
+		await noteLaneRun(dir, 'bob', now);
+		assert.equal(await turn('alice', now), true);
+		assert.equal(await memberHasWork('alice', 'today', dir, adapters, LANE), false);
+		assert.equal(await memberHasWork('alice', 'today', dir, adapters), true, 'the main loop is not held back');
+		assert.equal(await turn('bob', now), false, 'nothing marked');
+		assert.equal(await turn('alice', now + MAIN_TURN_MS), false, 'the main loop is busy: carry on in the lane');
+
+		// The main loop served `today` just now, so it won't be back for it until the cadence has passed.
+		const cadences = { pressing: 0, today: 10 * 60_000, thisWeek: 86_400_000, later: 86_400_000 };
+		await saveSchedulerState(await ensureLogsDir(dir), { lastServedAt: { pressing: now, today: now, thisWeek: now, later: now }, cadences });
+		assert.equal(await turn('alice', now + 9 * 60_000), false);
+		assert.equal(await turn('alice', now + 10 * 60_000), true);
+		await adapters.schedule.addEvent('bob', { title: 'Suite', time: PAST, mainLoop: true });
+		assert.equal(await turn('bob', now), true, 'a due event is due at any priority');
+
+		await adapters.tasks.updateTodo('alice', id, { mainLoop: false });
+		assert.equal(await turn('alice', now + 10 * 60_000), false);
 	});
 });

@@ -527,11 +527,11 @@ async function main() {
 		);
 
 		for (const priority of PRIORITY_ORDER) {
-			const withWork = await getMembersWithWork(members, priority, teamDir, adapters);
+			const withWork = await getMembersWithWork(members, priority, teamDir, adapters, { lane: opts.lane });
 			if (withWork.length > 0) {
 				console.log(`  [${priority}]`);
 				for (const m of withWork) {
-					const s = await resolveCycleSettings(m.name, priority, teamDir, adapters, opts);
+					const s = await resolveCycleSettings(m.name, priority, teamDir, adapters, opts, { lane: opts.lane });
 					const by = s.setBy.length ? ` (set by ${s.setBy.join(', ')})` : '';
 					console.log(`    ${m.name} (${m.title}) — ${s.model}, effort ${s.effort}${by}`);
 				}
@@ -586,6 +586,7 @@ async function main() {
 	}
 	opts.runner = runner.name;
 	const schedulerState = await loadSchedulerState(logsDir, opts.lane?.name);
+	schedulerState.cadences = opts.cadences;
 	// Who runs next out of turn: machine alerts and on-time events (wake.mjs). The main loop's.
 	const wake = opts.lane
 		? null
@@ -683,7 +684,7 @@ async function main() {
 					schedulerState.lastServedAt,
 					opts.cadences,
 					// Someone running elsewhere is no reason to start a pass.
-					async (m, p, t) => getMembersWithWork((await splitBusy(t, m)).free, p, t, adapters),
+					async (m, p, t) => getMembersWithWork((await splitBusy(t, m)).free, p, t, adapters, { lane: opts.lane }),
 					syncAdapter ? { syncAdapter, workDir: repoRoot, intervalMs: opts.remotePullMs } : null,
 					opts.lane ? {} : adapters, // for polling watches, which a lane leaves to the main loop
 					wake,

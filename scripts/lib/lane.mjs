@@ -2,6 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { appendFile, mkdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { MAIN } from './claims.mjs';
+import { updateJson } from './lock.mjs';
+import { mainLoopDue } from './state.mjs';
 
 /**
  * A lane: a second runner beside the main loop, so several members work at
@@ -68,6 +70,40 @@ export async function checkLink({ name, checkout, teamDir }) {
 	}
 }
 
+// ─── The main loop's turn ──────────────────────────────────────────────────────
+
+/**
+ * After a member's cycle in a lane, how long every lane leaves them alone while
+ * they have work marked `mainLoop` that the main loop would do now. Lanes come
+ * back within minutes and a claimed member is skipped, so without this the main
+ * loop would seldom find them free. The limit is for a main loop busy with a
+ * long pass: until it gets to them, they still run in a lane this often.
+ */
+export const MAIN_TURN_MS = 30 * 60 * 1000;
+
+/** When each member's last cycle in any lane ended: `{ [member]: ms }`. */
+const laneRunsPath = (teamDir) => join(teamDir, '.logs', 'lane-runs.json');
+
+/** Note that a member's cycle in a lane just ended. Call it before giving up the claim. */
+export async function noteLaneRun(teamDir, member, now = Date.now()) {
+	await updateJson(teamDir, 'lane-runs', laneRunsPath(teamDir), {}, (runs) => {
+		runs[member] = now;
+	}).catch((err) => console.warn(`[runner] Couldn't note ${member}'s lane run: ${err.message}`));
+}
+
+/** Whether the lanes should leave `member` to the main loop for now. */
+export async function isMainLoopsTurn(teamDir, member, adapters, now = Date.now()) {
+	const runs = await readFile(laneRunsPath(teamDir), 'utf-8').then(JSON.parse).catch(() => ({}));
+	if (now - (runs[member] ?? 0) >= MAIN_TURN_MS) return false;
+	const due = await mainLoopDue(join(teamDir, '.logs'), now);
+	if (!due) return false;
+	const marked = { mainLoop: true };
+	return (
+		!!(await adapters.tasks?.hasActionableTodos(member, due, marked)) ||
+		!!(await adapters.schedule?.hasDueEvents(member, new Date(now), marked))
+	);
+}
+
 /** The prompt section a lane adds to each cycle. */
 export function lanePromptLines(lane) {
 	return [
@@ -78,6 +114,7 @@ export function lanePromptLines(lane) {
 		`- Yours is \`${lane.checkout}\`. Keep code changes in it. It may be behind the remote; bring it up to date before relying on it.`,
 		'- `team/` in it is a link to the directory everyone shares. Never commit, move or delete the link. Give `find`, `du` and the like `team/` with the slash, or they stop at the link.',
 		'- Files under `team/` that others also edit can change under you: read one again just before you edit it.',
+		"- Work that needs a browser, a test suite, a build or a dev server is not for a lane. If a todo or event you find needs one and isn't marked for the main loop, set `mainLoop: true` on it (`update_todo`, `update_event`) and move on to other work. Don't mark it blocked: the main loop will do it. If a message asks for such work, make it a todo with `mainLoop: true` and archive the message.",
 		...(lane.prompt.trim() ? ['', lane.prompt.trim()] : []),
 	];
 }

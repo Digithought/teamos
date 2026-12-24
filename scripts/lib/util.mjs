@@ -22,6 +22,19 @@ export async function readTextOrEmpty(filePath) {
 	}
 }
 
+/** A true/false field as supplied: absent → undefined, null → false; anything but a boolean throws. */
+export function optionalFlag(value, key, where) {
+	if (value === undefined) return undefined;
+	if (value === null) return false;
+	if (typeof value !== 'boolean') throw new Error(`${where}: ${key} must be true or false`);
+	return value;
+}
+
+/** Filter todos or events by their `mainLoop` mark: true, only marked ones; false, only the rest; undefined, all. */
+export function matchesMainLoop(item, mainLoop) {
+	return mainLoop === undefined || (item.mainLoop === true) === mainLoop;
+}
+
 export async function checkPause(teamDir) {
 	return pathExists(join(teamDir, PAUSE_FILE));
 }

@@ -16,6 +16,8 @@ export interface TodoItem {
 	projectCode?: string;
 	/** Effort for the cycle that handles this item; absent means the member's. */
 	effort?: Effort;
+	/** Only the main loop can do it (a browser, a test suite, a build, a dev server); lanes leave it. README § Lanes. */
+	mainLoop?: boolean;
 	/** ISO timestamp. Absent on items from before this was recorded. */
 	createdAt?: string;
 	/** Who assigned this and is waiting on the answer. Absent on the member's own items. */

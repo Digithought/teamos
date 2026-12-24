@@ -30,6 +30,8 @@ export interface ScheduleEvent {
 	projectCode?: string;
 	/** Effort for the cycle that handles this event when it is due; absent means the member's. */
 	effort?: Effort;
+	/** Only the main loop can do it (a browser, a test suite, a build, a dev server); lanes leave it. README § Lanes. */
+	mainLoop?: boolean;
 	/**
 	 * Marks a system-injected event (e.g. the daily check-in) so the runner
 	 * recognizes it even after a rename or cadence change. Set only by the

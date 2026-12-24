@@ -236,3 +236,26 @@ test("a lane reads commit matches but never moves the cursor, so a stale checkou
 	assert.deepEqual(await lane().pendingMatches('Ann'), []);
 	assert.deepEqual(await scanning().pendingMatches('Ann'), []);
 });
+
+test('work marked for the main loop waits for it: a lane skips it, keeps its events due, then gives the main loop a turn', async (t) => {
+	const s = await setup(t, { members: ['Ann', 'Bo'] });
+	const file = (name, what) => join(s.teamDir, 'members', name, what);
+	const mark = { id: 'm', title: 'click through', priority: 'pressing', mainLoop: true };
+	await writeFile(file('Ann', 'todo.json'), JSON.stringify({ items: [mark] }));
+	const event = (title, extra) => ({ id: title, title, time: '2026-01-01T00:00:00.000Z', ...extra });
+	await writeFile(file('Bo', 'schedule.json'), JSON.stringify({ events: [event('suite', { mainLoop: true }), event('note')] }));
+
+	const lane = () => s.run(s.checkouts.lane1, ...s.laneArgs('lane1', 'Ann,Bo'), '--once', '--max-cycles', '3').done;
+	const ran = async () => (await s.runs()).filter((n) => n.what === 'start').map((n) => n.member);
+	assert.equal(await lane(), 0);
+	assert.deepEqual(await ran(), ['Bo'], 'Ann has nothing for a lane; Bo, once');
+	assert.deepEqual((await json(file('Bo', 'schedule.json'))).events.map((e) => e.title), ['suite']);
+	assert.equal(await lane(), 0);
+	assert.deepEqual(await ran(), ['Bo'], "the main loop's turn, in every later lane run too");
+
+	assert.equal(await s.run(s.main, '--no-commit', '--no-clerk', '--once', '--max-cycles', '1').done, 0);
+	assert.deepEqual(await ran(), ['Bo', 'Ann', 'Bo']);
+	assert.deepEqual((await json(file('Bo', 'schedule.json'))).events, []);
+	assert.equal(await lane(), 0);
+	assert.deepEqual((await ran()).slice(3), ['Bo', 'Bo', 'Bo'], 'nothing marked is left on Bo, so nothing holds the lane back');
+});

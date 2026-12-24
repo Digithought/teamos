@@ -250,6 +250,7 @@ export const api = {
 			projectCode?: string;
 			effort?: Effort;
 			onTime?: boolean;
+			mainLoop?: boolean;
 		},
 	) => post<{ id: string }>(`/api/members/${encodeURIComponent(name)}/schedule`, input),
 	updateEvent: (
@@ -263,6 +264,7 @@ export const api = {
 			projectCode?: string;
 			effort?: Effort | null;
 			onTime?: boolean;
+			mainLoop?: boolean;
 		},
 	) => patch(`/api/members/${encodeURIComponent(name)}/schedule/${encodeURIComponent(id)}`, patchBody),
 	removeEvent: (name: string, id: string) =>

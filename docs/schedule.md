@@ -57,6 +57,7 @@ Field reference:
 | `projectCode` | no | Optional project tag for filtering/grouping |
 | `effort` | no | Effort for the cycle that handles this event when due (`low`…`max`); `null` on update clears it. See README § *Model and effort* |
 | `onTime` | no | `true`: run the owner next once this is due, instead of when their turn comes. See *On-time events* |
+| `mainLoop` | no | `true`: only the main loop can do this (it needs a browser, a test suite, a build or a dev server), so lanes leave it alone; `false` on update clears it. See README § *Lanes* |
 | `systemKey` | no | Identifies a system-injected event (e.g. `daily-checkin`); runner-owned, not settable through `add_event`/`update_event` |
 
 ### Recurrence descriptor
@@ -104,6 +105,7 @@ Returns every event in the caller's schedule, sorted by `time` ascending:
   recurrence?,         // present iff the event recurs
   projectCode?,
   onTime?,             // true iff marked to run on time
+  mainLoop?,           // true iff only the main loop can do it
   isDue                // true iff time <= now
 }
 ```
@@ -124,6 +126,7 @@ add_event({
   },
   projectCode?: string,
   onTime?: boolean,         // run me next once this is due; see On-time events
+  mainLoop?: boolean,       // only the main loop can do it; lanes leave it
 }) → { id: string }
 ```
 
@@ -141,6 +144,7 @@ update_event(id: string, patch: {
   recurrence?: { … } | null,   // null removes recurrence (converts to one-time)
   projectCode?: string,
   onTime?: boolean,              // false clears the mark
+  mainLoop?: boolean,            // likewise
 }) → void
 ```
 
@@ -174,13 +178,15 @@ The agent sees its due and upcoming events without ever calling `list_events` in
 After a successful cycle, the runner calls:
 
 ```
-adapter.acknowledgeDue(member, cycleStartTime) → void
+adapter.acknowledgeDue(member, cycleStartTime, { mainLoop? }) → void
 ```
 
 For every event that was due at `cycleStartTime`:
 
 - If it has a `recurrence`: the adapter computes the next occurrence after `cycleStartTime` and writes it back to `time`. If the computed next occurrence is past `endDate`, the event is removed instead.
 - If it is one-time: the adapter removes it.
+
+A lane passes `mainLoop: false`, which leaves due events with that mark as they are: its cycle didn't serve them.
 
 This is the mechanism that keeps the schedule clean. Agents never see the advancement logic; they just notice that due events disappear (one-time) or reappear with a future `time` (recurring) on the next cycle.
 
@@ -195,8 +201,10 @@ If an event fires and the agent can't complete the associated work in one cycle,
 A member has scheduled work when any event in their schedule is due (i.e., `time <= now`). The `work-detection` module asks the adapter directly:
 
 ```
-adapter.hasDueEvents(member, now) → boolean
+adapter.hasDueEvents(member, now, { mainLoop? }) → boolean
 ```
+
+`mainLoop: false` counts only events without that mark, which is how a lane asks; `true` counts only events with it.
 
 For the file adapter this is an O(events)-per-member scan. Future adapters (e.g. Google Calendar) may cache or use server-side filters; the contract only requires a boolean answer.
 
@@ -206,7 +214,7 @@ A due event is ordinary work: its owner runs when their turn comes, which in a b
 
 - Each occurrence does this once. If the cycle fails, the event is still due and wakes its owner again after 10 minutes.
 - An owner who is already running, in the main loop or a lane, is woken when that cycle ends, if the event fell due after it began.
-- Only the main loop does this. A lane that is free takes a due event in the ordinary way.
+- Only the main loop does this. A lane that is free takes a due event in the ordinary way, unless it is marked `mainLoop`.
 
 Use it where a late start costs something, such as a release window or a measurement tied to a deploy. Every use puts the other members back, so check-ins and reviews don't carry it. It shares its code with the host's wake markers: `scripts/lib/wake.mjs`.
 

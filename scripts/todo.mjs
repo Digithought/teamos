@@ -18,7 +18,7 @@ const USAGE = `Usage (from the project root, or with TEAMOS_TEAM_DIR set):
   node teamos/scripts/todo.mjs list     --as <member> [--assigned]
   node teamos/scripts/todo.mjs assign   --as <member> --to <member> --title <text> --priority <p>
                                         [--default <text> --default-by <date>] [--message <id>]
-                                        [--project <code>] [--urgent]          < description
+                                        [--project <code>] [--urgent] [--main-loop]   < description
   node teamos/scripts/todo.mjs complete --as <member> <id>                     < answer
   node teamos/scripts/todo.mjs close    --as <member> --on <member> <id> --outcome <o>   < note
 
@@ -28,6 +28,7 @@ const USAGE = `Usage (from the project root, or with TEAMOS_TEAM_DIR set):
   --on        whose list the task to close is on
   --priority  ${PRIORITY_ORDER.join(', ')}
   --outcome   ${CLOSE_OUTCOMES.join(', ')}
+  --main-loop only the main loop can do it, not a lane: it needs a browser, a test suite, a build or a dev server
   --json      print JSON
 
 The description, answer or note (markdown) is read from stdin. "assign" needs a
@@ -50,7 +51,7 @@ async function readStdin() {
 }
 
 function formatItem(item) {
-	const lines = [`[${item.priority}]${item.status === 'blocked' ? ' [BLOCKED]' : ''} ${item.title}`, `  id: ${item.id}`];
+	const lines = [`[${item.priority}]${item.status === 'blocked' ? ' [BLOCKED]' : ''}${item.mainLoop ? ' [main loop]' : ''} ${item.title}`, `  id: ${item.id}`];
 	if (item.member) lines.push(`  on: ${item.member}`);
 	if (item.from && !item.member) lines.push(`  from: ${item.from}`);
 	if (item.default) lines.push(`  ${item.overdue ? 'OVERDUE, ' : ''}default after ${item.defaultBy}: ${item.default}`);
@@ -76,6 +77,7 @@ const COMMANDS = {
 			defaultBy: values['default-by'],
 			projectCode: values.project,
 			urgent: values.urgent,
+			mainLoop: values['main-loop'],
 		});
 		return { json: result, text: result.id };
 	},
@@ -105,6 +107,7 @@ async function main() {
 			message: { type: 'string' },
 			project: { type: 'string' },
 			urgent: { type: 'boolean' },
+			'main-loop': { type: 'boolean' },
 			outcome: { type: 'string' },
 			json: { type: 'boolean' },
 			help: { type: 'boolean' },

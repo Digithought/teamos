@@ -2,6 +2,7 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isEffort, optionalEffort, patchEffort } from '../effort.mjs';
 import { lockState, replaceFile } from '../lock.mjs';
+import { matchesMainLoop, optionalFlag } from '../util.mjs';
 
 /**
  * File-based schedule adapter.
@@ -91,14 +92,6 @@ export function nextOccurrence(base, recurrence, after) {
 		return d;
 	}
 	return new Date(baseDate.getTime() + interval * 24 * 60 * 60 * 1000);
-}
-
-/** `onTime` as supplied: absent → undefined, null → false; anything but a boolean throws. */
-function onTimeFlag(value, where) {
-	if (value === undefined) return undefined;
-	if (value === null) return false;
-	if (typeof value !== 'boolean') throw new Error(`${where}: onTime must be true or false`);
-	return value;
 }
 
 export class FileScheduleAdapter {
@@ -202,6 +195,7 @@ export class FileScheduleAdapter {
 			}
 			if (isEffort(entry.effort)) normalized.effort = entry.effort;
 			if (entry.onTime === true) normalized.onTime = true;
+			if (entry.mainLoop === true) normalized.mainLoop = true;
 			events.push(normalized);
 		}
 		return { events, mutated };
@@ -231,7 +225,8 @@ export class FileScheduleAdapter {
 			);
 		}
 		const effort = optionalEffort(input.effort, 'add_event');
-		const onTime = onTimeFlag(input.onTime, 'add_event');
+		const onTime = optionalFlag(input.onTime, 'onTime', 'add_event');
+		const mainLoop = optionalFlag(input.mainLoop, 'mainLoop', 'add_event');
 
 		const event = {
 			id: makeEventId(),
@@ -247,6 +242,7 @@ export class FileScheduleAdapter {
 		}
 		if (effort) event.effort = effort;
 		if (onTime) event.onTime = true;
+		if (mainLoop) event.mainLoop = true;
 		// Internal only — the MCP `add_event` tool handler never forwards this
 		// field from agent-supplied args, so only trusted callers (the
 		// runner's system-event injectors) can set it.
@@ -307,8 +303,10 @@ export class FileScheduleAdapter {
 				else next.projectCode = String(patch.projectCode);
 			}
 			patchEffort(next, patch.effort, 'update_event');
-			const onTime = onTimeFlag(patch.onTime, 'update_event');
-			if (onTime !== undefined) next.onTime = onTime || undefined;
+			for (const key of ['onTime', 'mainLoop']) {
+				const flag = optionalFlag(patch[key], key, 'update_event');
+				if (flag !== undefined) next[key] = flag || undefined;
+			}
 
 			events[idx] = next;
 			await this._writeEvents(member, events);
@@ -326,9 +324,10 @@ export class FileScheduleAdapter {
 		});
 	}
 
-	async hasDueEvents(member, now = new Date()) {
+	/** `mainLoop`: count only events with (true) or without (false) that mark. */
+	async hasDueEvents(member, now = new Date(), { mainLoop } = {}) {
 		const events = await this._loadNormalized(member);
-		return events.some((e) => new Date(e.time) <= now);
+		return events.some((e) => new Date(e.time) <= now && matchesMainLoop(e, mainLoop));
 	}
 
 	/**
@@ -339,9 +338,10 @@ export class FileScheduleAdapter {
 	 *
 	 * Called by the runner after a successful cycle. Idempotent: if called
 	 * twice for the same cycleStartTime it still leaves the schedule in the
-	 * right state.
+	 * right state. `mainLoop: false` leaves events with that mark due: a lane's
+	 * cycle didn't serve them.
 	 */
-	async acknowledgeDue(member, cycleStartTime) {
+	async acknowledgeDue(member, cycleStartTime, { mainLoop } = {}) {
 		const cutoff = cycleStartTime instanceof Date ? cycleStartTime : new Date(cycleStartTime);
 		return this._change(member, async () => {
 			const events = await this._loadLocked(member);
@@ -349,7 +349,7 @@ export class FileScheduleAdapter {
 			const next = [];
 			for (const event of events) {
 				const eventTime = new Date(event.time);
-				if (eventTime > cutoff) {
+				if (eventTime > cutoff || !matchesMainLoop(event, mainLoop)) {
 					next.push(event);
 					continue;
 				}

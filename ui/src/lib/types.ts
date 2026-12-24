@@ -253,6 +253,8 @@ export interface TodoItem {
 	description?: string;
 	projectCode?: string;
 	effort?: Effort;
+	/** Left to the main loop by the lanes (README § Lanes). */
+	mainLoop?: boolean;
 	/** Who assigned it. Completing it sends them the answer. Absent on the owner's own items. */
 	from?: string;
 	createdAt?: string;
@@ -274,6 +276,7 @@ export interface NewTodo {
 	description?: string;
 	projectCode?: string;
 	effort?: Effort;
+	mainLoop?: boolean;
 	from?: string;
 }
 
@@ -287,6 +290,8 @@ export interface ScheduleEvent {
 	effort?: Effort;
 	/** Runs its owner next once due (docs/schedule.md § On-time Events). */
 	onTime?: boolean;
+	/** Left to the main loop by the lanes (README § Lanes). */
+	mainLoop?: boolean;
 	isDue?: boolean;
 	systemKey?: string;
 }

@@ -57,6 +57,17 @@ test('assign, list, complete and close from the command line', async () => {
 	});
 });
 
+test('assign --main-loop marks the item, and list shows it', async () => {
+	await withTeam(async ({ run }) => {
+		const args = ['assign', '--as', 'Nate', '--to', 'Ada', '--title', 'Click through', '--priority', 'today'];
+		assert.equal((await run([...args, '--main-loop'], 'The new page.')).code, 0);
+		assert.equal((await run(args, 'The old page.')).code, 0);
+		const items = JSON.parse((await run(['list', '--as', 'Ada', '--json'])).stdout);
+		assert.deepEqual(items.map((i) => i.mainLoop), [true, undefined]);
+		assert.match((await run(['list', '--as', 'Ada'])).stdout, /\[today\] \[main loop\] Click through/);
+	});
+});
+
 test('mistakes exit 1 and say what is missing', async () => {
 	await withTeam(async ({ run }) => {
 		for (const [args, pattern] of [

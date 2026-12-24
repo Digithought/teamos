@@ -113,6 +113,7 @@ function shortDate(iso: string): string {
 		{#if item.status === 'blocked'}<span class="tag blocked">blocked</span>{/if}
 		{#if item.projectCode}<span class="tag">{item.projectCode}</span>{/if}
 		{#if item.effort}<span class="tag" title="Effort for the cycle that handles this">effort: {item.effort}</span>{/if}
+		{#if item.mainLoop}<span class="tag" title="The lanes leave this to the main loop">main loop</span>{/if}
 	</div>
 
 	{#if item.from || item.createdAt}

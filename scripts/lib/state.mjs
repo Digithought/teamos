@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { checkStop, MAIN } from './claims.mjs';
 import { replaceFile } from './lock.mjs';
-import { PRIORITY_ORDER } from './scheduler.mjs';
+import { DEFAULT_CADENCE_MS, PRIORITY_ORDER } from './scheduler.mjs';
 import { checkPause } from './util.mjs';
 import { WAKE_POLL_MS } from './wake.mjs';
 
@@ -50,9 +50,26 @@ export async function saveSchedulerState(logsDir, state, lane = null) {
 		lastClerkAt: state.lastClerkAt,
 		lastEfficiencyAt: state.lastEfficiencyAt,
 		wakeConsumed: state.wakeConsumed,
+		cadences: state.cadences, // for the lanes, below
 		updatedAt: new Date().toISOString(),
 	};
 	await replaceFile(statePath(logsDir, lane), `${JSON.stringify(out, null, '\t')}\n`).catch(() => {});
+}
+
+/**
+ * The lowest priority the main loop's cadences let it serve now, as a lane sees
+ * it; undefined for none. The main loop saves its state between passes, so
+ * during one this can name a priority it has already served, never miss a due one.
+ */
+export async function mainLoopDue(logsDir, now = Date.now()) {
+	let state = {};
+	try {
+		state = JSON.parse(await readFile(statePath(logsDir), 'utf-8'));
+	} catch {
+		/* no pass finished yet: everything is due */
+	}
+	const cadences = { ...DEFAULT_CADENCE_MS, ...state.cadences };
+	return PRIORITY_ORDER.findLast((p) => now - (state.lastServedAt?.[p] ?? 0) >= cadences[p]);
 }
 
 /**

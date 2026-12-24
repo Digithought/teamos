@@ -95,6 +95,7 @@ let newEventTitle = $state('');
 let newEventTime = $state('');
 let newEventEffort = $state<Effort | ''>('');
 let newEventOnTime = $state(false);
+let newEventMainLoop = $state(false);
 
 async function addEvent() {
 	if (!newEventTime || !detail) return;
@@ -104,9 +105,11 @@ async function addEvent() {
 		time: new Date(newEventTime).toISOString(),
 		effort: newEventEffort || undefined,
 		onTime: newEventOnTime || undefined,
+		mainLoop: newEventMainLoop || undefined,
 	});
 	newEventEffort = '';
 	newEventOnTime = false;
+	newEventMainLoop = false;
 	const fresh = await api.schedule(name);
 	detail.schedule.events = fresh.events as typeof detail.schedule.events;
 	newEventTitle = '';
@@ -352,6 +355,7 @@ async function deleteMember() {
 					{/each}
 				</select>
 				<label class="add-check" title="Once due, run this member next instead of when their turn comes"><input type="checkbox" bind:checked={newEventOnTime} /> on time</label>
+				<label class="add-check" title="Needs a browser, a test suite, a build or a dev server: the lanes leave it to the main loop"><input type="checkbox" bind:checked={newEventMainLoop} /> main loop only</label>
 				<button class="add-btn" onclick={addEvent}>Add</button>
 			</div>
 			{#if detail.schedule.events.length === 0}
@@ -365,6 +369,9 @@ async function deleteMember() {
 						{/if}
 						{#if event.onTime}
 							<span class="project-badge" title="Runs this member next once it is due">on time</span>
+						{/if}
+						{#if event.mainLoop}
+							<span class="project-badge" title="The lanes leave this to the main loop">main loop</span>
 						{/if}
 						{#if event.effort}
 							<span class="project-badge" title="Effort for the cycle that handles this">effort: {event.effort}</span>

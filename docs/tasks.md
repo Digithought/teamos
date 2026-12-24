@@ -70,6 +70,7 @@ Field reference:
 | `notes` | no | Free-form updates — progress, blockers, context |
 | `projectCode` | no | Optional project tag for filtering/grouping |
 | `effort` | no | Effort for the cycle that handles this todo (`low`…`max`); `null` on update clears it. See README § *Model and effort* |
+| `mainLoop` | no | `true`: only the main loop can do this (it needs a browser, a test suite, a build or a dev server), so lanes leave it alone; `false` on update clears it. See README § *Lanes* |
 | `createdAt` | no | ISO timestamp, set by the adapter. Absent on items from before it was recorded |
 | `from` | no | Who assigned the item and is waiting on the answer. Set by the adapter from the caller; absent on a member's own items |
 | `messageId` | no | The message that explains it; the answer threads under it |
@@ -104,7 +105,7 @@ A question sent as a message gets lost among the others. Assigned, it stays on t
 
 **A human's reply counts too.** When a task has a `messageId`, a human who simply replies in that thread to the asker has answered: every task of that asker's on their list for that message is closed. Answering through the task closes only that one. Filing a chat transcript never closes anything.
 
-Only the owner may answer. The clerk may tidy other members' lists but can't answer for them, and no agent can answer as a human. The owner may change an assigned item's priority, status, notes, project or effort, not its title or description, and may not drop it without an answer. System members (`type: "system"`) neither assign nor receive tasks, and an AI member that isn't active can't be given one.
+Only the owner may answer. The clerk may tidy other members' lists but can't answer for them, and no agent can answer as a human. The owner may change an assigned item's priority, status, notes, project, effort or `mainLoop`, not its title or description, and may not drop it without an answer. System members (`type: "system"`) neither assign nor receive tasks, and an AI member that isn't active can't be given one.
 
 ### Urgent tasks: a phone push
 
@@ -128,7 +129,7 @@ Returns every open todo for the caller, in priority order (`pressing` → `later
 
 ```
 {
-  id, title, description?, priority, status?, notes?, projectCode?, effort?,
+  id, title, description?, priority, status?, notes?, projectCode?, effort?, mainLoop?,
   createdAt?, from?, messageId?, default?, defaultBy?, urgent?
 }
 ```
@@ -143,6 +144,7 @@ add_todo({
   notes?: string,
   projectCode?: string,
   status?: "blocked",       // rare; usually added unblocked and blocked later
+  mainLoop?: boolean,       // only the main loop can do it; lanes leave it
 }) → { id: string }
 ```
 
@@ -158,6 +160,7 @@ update_todo(id: string, patch: {
   notes?: string,
   projectCode?: string,
   status?: "blocked" | null,   // null clears the blocked status
+  mainLoop?: boolean,          // false clears the mark
 }) → void
 ```
 
@@ -263,8 +266,10 @@ The runner does **not** filter the list to the current priority level when build
 A member has task work at a given priority when their list contains at least one item whose `priority` is at or above the requested level and whose `status` is not `blocked`. The `work-detection` module asks the adapter this question directly:
 
 ```
-adapter.hasActionableTodos(member, priority) → boolean
+adapter.hasActionableTodos(member, priority, { mainLoop? }) → boolean
 ```
+
+`mainLoop: false` counts only items without that mark, which is how a lane asks; `true` counts only items with it.
 
 For the file adapter this is an O(1)-per-member check: read `todo.json`, scan for any non-blocked item at or above the priority. Future adapters (e.g. GitHub Issues) may cache or paginate; the contract only requires a boolean answer.
 

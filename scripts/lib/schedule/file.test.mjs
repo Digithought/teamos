@@ -101,3 +101,25 @@ test('the add_event tool passes onTime through', async () => {
 		assert.equal((await adapter.listEvents('eve'))[0]?.onTime, true);
 	});
 });
+
+test('mainLoop survives a rewrite, a recurrence and the MCP tools; a lane neither counts nor clears such an event', async () => {
+	await withAdapter(async (adapter) => {
+		const time = '2026-04-15T09:00:00.000Z';
+		const env = { TEAMOS_MEMBER_NAME: 'eve' };
+		await callTool(adapter.teamDir, env, 'add_event', { title: 'Suite', time, mainLoop: true, recurrence: { frequency: 'daily', interval: 1 } });
+		const [{ id }] = await adapter.listEvents('eve');
+		const now = new Date(time);
+		assert.equal(await adapter.hasDueEvents('eve', now), true);
+		assert.equal(await adapter.hasDueEvents('eve', now, { mainLoop: false }), false);
+		await adapter.acknowledgeDue('eve', now, { mainLoop: false });
+		assert.equal((await adapter.listEvents('eve'))[0].time, time, 'still due');
+		await adapter.acknowledgeDue('eve', now);
+		await callTool(adapter.teamDir, env, 'update_event', { id, title: 'Whole suite' });
+		let [event] = await adapter.listEvents('eve');
+		assert.deepEqual([event.title, event.time, event.mainLoop], ['Whole suite', '2026-04-16T09:00:00.000Z', true]);
+		await callTool(adapter.teamDir, env, 'update_event', { id, mainLoop: false });
+		[event] = await adapter.listEvents('eve');
+		assert.equal('mainLoop' in event, false);
+		await assert.rejects(adapter.updateEvent('eve', id, { mainLoop: 'yes' }), /true or false/);
+	});
+});

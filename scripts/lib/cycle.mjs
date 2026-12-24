@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { agentSupportsResume, agentTakesNotes, runAgent } from './agents/index.mjs';
 import { checkStop, claimMember, MAIN, otherRunners, splitBusy, waitWhilePaused } from './claims.mjs';
-import { checkLink, lanePromptLines } from './lane.mjs';
+import { checkLink, lanePromptLines, noteLaneRun } from './lane.mjs';
 import { buildCleanupPrompt, leftoversSince, readClaims, snapshotDirty, withoutClaimed } from './leftovers.mjs';
 import { procId } from './lock.mjs';
 import { acknowledgeMemos, buildMemosSection } from './memos.mjs';
@@ -112,7 +112,7 @@ async function pushMessages(out, summaries, messagingAdapter) {
 export function formatTodoForPrompt(item, { forOwner = true } = {}) {
 	const parts = [];
 	parts.push(
-		`- [${item.priority}]${item.status === 'blocked' ? ' [BLOCKED]' : ''} ${item.title}  \`(id: ${item.id})\``,
+		`- [${item.priority}]${item.status === 'blocked' ? ' [BLOCKED]' : ''}${item.mainLoop ? ' [main loop]' : ''} ${item.title}  \`(id: ${item.id})\``,
 	);
 	if (item.description) parts.push(`    ${item.description.replace(/\n/g, '\n    ')}`);
 	if (item.from) {
@@ -128,7 +128,15 @@ export function formatTodoForPrompt(item, { forOwner = true } = {}) {
 	return parts.join('\n');
 }
 
-export async function buildTodoSection(member, tasksAdapter) {
+/** What a lane's cycle shows of items marked `mainLoop`: that they exist, and no more. */
+function leftForMainLoop(items) {
+	if (items.length === 0) return '';
+	const list = items.map((i) => `${i.title}  \`(id: ${i.id})\``).join('\n- ');
+	return `\n\nLeft for the main loop, which will do them. Not for this cycle:\n- ${list}`;
+}
+
+/** In a `lane`, items marked `mainLoop` are only named, unless blocked: anyone may unblock one. */
+export async function buildTodoSection(member, tasksAdapter, { lane } = {}) {
 	if (!tasksAdapter) return '_(tasks adapter unavailable)_';
 	let items;
 	try {
@@ -137,7 +145,9 @@ export async function buildTodoSection(member, tasksAdapter) {
 		return `_Your todo list could not be read, so there may be work here that isn't shown: ${err.message}_`;
 	}
 	if (items.length === 0) return '_No open todos._';
-	return items.map(formatTodoForPrompt).join('\n');
+	const left = lane ? items.filter((i) => i.mainLoop === true && i.status !== 'blocked') : [];
+	const mine = items.filter((i) => !left.includes(i));
+	return `${mine.length === 0 ? '_No open todos for this lane._' : mine.map(formatTodoForPrompt).join('\n')}${leftForMainLoop(left)}`;
 }
 
 function formatWaitingForPrompt(item) {
@@ -170,15 +180,16 @@ function formatEventForPrompt(event) {
 	const rec = event.recurrence
 		? ` (${event.recurrence.frequency} ×${event.recurrence.interval}${event.recurrence.endDate ? `, until ${event.recurrence.endDate}` : ''})`
 		: '';
-	const onTime = event.onTime ? ' [on time]' : '';
-	parts.push(`- **${event.title || '(untitled)'}** — ${event.time}${rec}${onTime}  \`(id: ${event.id})\``);
+	const marks = `${event.onTime ? ' [on time]' : ''}${event.mainLoop ? ' [main loop]' : ''}`;
+	parts.push(`- **${event.title || '(untitled)'}** — ${event.time}${rec}${marks}  \`(id: ${event.id})\``);
 	if (event.description) parts.push(`    ${event.description.replace(/\n/g, '\n    ')}`);
 	if (event.projectCode) parts.push(`    project: ${event.projectCode}`);
 	if (event.effort) parts.push(`    effort: ${event.effort}`);
 	return parts.join('\n');
 }
 
-export async function buildScheduleSections(member, scheduleAdapter) {
+/** In a `lane`, due events marked `mainLoop` are only named. */
+export async function buildScheduleSections(member, scheduleAdapter, { lane } = {}) {
 	if (!scheduleAdapter) {
 		return {
 			due: '_(schedule adapter unavailable)_',
@@ -186,10 +197,11 @@ export async function buildScheduleSections(member, scheduleAdapter) {
 		};
 	}
 	const events = await scheduleAdapter.listEvents(member).catch(() => []);
-	const due = events.filter((e) => e.isDue);
+	const left = lane ? events.filter((e) => e.isDue && e.mainLoop) : [];
+	const due = events.filter((e) => e.isDue && !left.includes(e));
 	const upcoming = events.filter((e) => !e.isDue);
 	return {
-		due: due.length === 0 ? '_No events due this cycle._' : due.map(formatEventForPrompt).join('\n'),
+		due: `${due.length === 0 ? '_No events due this cycle._' : due.map(formatEventForPrompt).join('\n')}${leftForMainLoop(left)}`,
 		upcoming: upcoming.length === 0 ? '_No upcoming events._' : upcoming.map(formatEventForPrompt).join('\n'),
 	};
 }
@@ -280,9 +292,9 @@ export async function buildCyclePrompt(member, priority, teamDir, adapters = {},
 		readTextOrEmpty(join(teamDir, 'members.json')),
 		readTextOrEmpty(join(memberDir, 'profile.md')),
 		readTextOrEmpty(join(memberDir, 'state.md')),
-		buildTodoSection(member.name, adapters.tasks),
+		buildTodoSection(member.name, adapters.tasks, { lane }),
 		buildWaitingSection(member.name, adapters.tasks),
-		buildScheduleSections(member.name, adapters.schedule),
+		buildScheduleSections(member.name, adapters.schedule, { lane }),
 		buildCommitTriggersSection(member.name, adapters.triggers),
 		buildWatchesSection(member.name, adapters.watches),
 	]);
@@ -447,10 +459,8 @@ async function runMember({ member, claim, priority, cycleCount, opts, teamDir, l
 		claim.update({ agent: procId(pid) }).catch(() => {});
 	};
 	const currentLog = buildLogPath(logsDir, member.name, priority);
-	const settings = await resolveCycleSettings(member.name, priority, teamDir, adapters, {
-		model: opts.model,
-		effort: opts.effort,
-	});
+	const base = { model: opts.model, effort: opts.effort };
+	const settings = await resolveCycleSettings(member.name, priority, teamDir, adapters, base, { lane: opts.lane });
 	const effortLine = `${settings.effort}${settings.setBy.length ? ` (set by ${settings.setBy.join(', ')})` : ''}`;
 
 	console.log(
@@ -542,7 +552,8 @@ async function runMember({ member, claim, priority, cycleCount, opts, teamDir, l
 		// Only acknowledge on success — on failure, due events fire again
 		// next cycle (at-least-once semantics).
 		if (adapters.schedule) {
-			await adapters.schedule.acknowledgeDue(member.name, cycleStart).catch((err) => {
+			const served = opts.lane ? { mainLoop: false } : {};
+			await adapters.schedule.acknowledgeDue(member.name, cycleStart, served).catch((err) => {
 				console.error(`[runner] acknowledgeDue failed for ${member.name}: ${err.message}`);
 			});
 		}
@@ -629,7 +640,8 @@ export async function runCycle({
 		try {
 			// This list was made before the members ahead of this one ran. With other
 			// runners about, one of them may have done this member's work since.
-			if ((await otherRunners(teamDir, runner)).length > 0 && !(await memberHasWork(member.name, priority, teamDir, adapters))) {
+			const stillHasWork = () => memberHasWork(member.name, priority, teamDir, adapters, { lane: opts.lane });
+			if ((await otherRunners(teamDir, runner)).length > 0 && !(await stillHasWork())) {
 				skipped++;
 				console.log(`[runner] ${member.name} has no ${priority} work left — skipping.`);
 				continue;
@@ -650,6 +662,7 @@ export async function runCycle({
 					failureState,
 					adapters,
 				})) ?? lastError;
+			if (opts.lane) await noteLaneRun(teamDir, member.name);
 		} finally {
 			await claim.release();
 		}
@@ -767,7 +780,7 @@ export async function runPass({
 			if (isBudgetExhausted(priority)) continue;
 			const cadence = opts.cadences[priority];
 			if (cadence && Date.now() - (lastServedAt[priority] ?? 0) < cadence) continue;
-			const membersWithWork = await getMembersWithWork(free, priority, teamDir, adapters);
+			const membersWithWork = await getMembersWithWork(free, priority, teamDir, adapters, { lane: opts.lane });
 			if (membersWithWork.length > 0) {
 				candidates.push({ priority, members: membersWithWork });
 			}
