@@ -267,6 +267,7 @@ node teamos/scripts/run.mjs --no-commit
 | `--lane <name>` | — | Run as a lane beside the main loop (see **Lanes**); needs `--members` |
 | `--members <a,b>` | — | Who the lane may run |
 | `--lane-prompt <file>` | — | Text added to every prompt in the lane |
+| `--lane-heavy` | — | The lane runs members for work marked `mainLoop`; needs `--lane-prompt` |
 | `--dry-run` | — | List members with work, don't invoke agent |
 
 ### Member identity and leftovers
@@ -391,6 +392,10 @@ node ~/lanes/think/teamos/scripts/run.mjs --lane think --members Ann,Bo --lane-p
 - `--lane-prompt` is text added to every prompt in the lane, such as "no builds or test suites here".
 - A todo or event marked `mainLoop: true` is one only the main loop can do: it needs a browser, a test suite, a build or a dev server. It gives a lane no reason to run its member, and the lane's prompt only names it. A due event so marked stays due after a lane's cycle. The main loop treats it like any other. Members set it with the todo and event tools, people on the dashboard or with `todo.mjs assign --main-loop`.
 - Lanes come back within minutes, so they also leave the main loop a turn: when a member's cycle in a lane ends, no lane runs them again for 30 minutes (`MAIN_TURN_MS`) while they have marked work that is due by the main loop's own cadences. Before those cadences come round, or once the marked work is done, lanes aren't held back. If the main loop is busy for longer, a lane may run them once more, then waits again. New mail for them waits too, unless the main loop gets there first.
+- A lane started with `--lane-heavy` helps the main loop with the marked work. It runs only members who have some, at the marked item's priority, and the cycle serves whatever else they have too. Marked items appear in full, set the effort, and due events are cleared, as in the main loop.
+  - `--lane-prompt` is required: it says which marked work is allowed, such as "one browser at a time, no full test suites". The member leaves the rest marked for the main loop.
+  - So that work it must leave doesn't bring it straight back, a heavy lane leaves a member alone for 30 minutes (`HEAVY_GAP_MS`) after their cycle in one.
+  - The main loop's turn above doesn't hold a heavy lane back. Its cycles do start one for the other lanes.
 - The main loop alone does the upkeep: clerk, housekeeping, migrations, recurring events, commit scans, watch probes, wake markers, on-time events and sync. A lane never commits for its members (`--no-commit`), and keeps its scheduling in `scheduler-state.<lane>.json`. So with the main loop stopped, a lane's members get no new trigger or watch matches.
 - Cadences count per runner. A new lane waits a full `--cadence` before its first `today` work, unless you set it lower.
 - `team/.stop` and `team/.pause` apply to lanes too; `team/.logs/<lane>.stop` stops one lane.

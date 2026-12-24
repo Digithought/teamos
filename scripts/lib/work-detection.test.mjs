@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { buildCyclePrompt, buildInboxSection } from './cycle.mjs';
-import { isMainLoopsTurn, MAIN_TURN_MS, noteLaneRun } from './lane.mjs';
+import { HEAVY_GAP_MS, heavyLaneHasWork, isMainLoopsTurn, MAIN_TURN_MS, noteLaneRun } from './lane.mjs';
 import { FileMessagingAdapter } from './messaging/file.mjs';
 import { FileScheduleAdapter } from './schedule/file.mjs';
 import { saveSchedulerState } from './state.mjs';
@@ -145,5 +145,54 @@ test("after a lane run, lanes leave a member with due marked work to the main lo
 
 		await adapters.tasks.updateTodo('alice', id, { mainLoop: false });
 		assert.equal(await turn('alice', now + 10 * 60_000), false);
+	});
+});
+
+const HEAVY = { lane: { name: 'app', checkout: '/lane', prompt: 'ONE BROWSER', heavy: true } };
+
+test('a heavy lane runs only members with marked work, at its priority, and serves the rest of theirs too', async () => {
+	await withWork(async (dir, adapters) => {
+		await adapters.tasks.addTodo('alice', { title: 'Click through', description: 'Open the page', priority: 'today', mainLoop: true, effort: 'max' });
+		await adapters.tasks.addTodo('alice', { title: 'Write it up', priority: 'pressing' });
+		await adapters.schedule.addEvent('alice', { title: 'Look at the page', description: 'Every last corner', time: PAST, mainLoop: true });
+		await adapters.tasks.addTodo('bob', { title: 'Write', priority: 'pressing' });
+		const { id } = await adapters.tasks.addTodo('carol', { title: 'Click', priority: 'today', mainLoop: true });
+		const has = (name, priority) => memberHasWork(name, priority, dir, adapters, HEAVY);
+		assert.equal(await has('alice', 'pressing'), true, 'a due event is due at any priority');
+		assert.equal(await has('bob', 'later'), false, 'nothing marked');
+		assert.equal(await has('carol', 'pressing'), false);
+		assert.equal(await has('carol', 'today'), true);
+		await adapters.tasks.updateTodo('carol', id, { status: 'blocked' });
+		assert.equal(await has('carol', 'later'), false);
+
+		const base = { model: 'opus', effort: 'medium' };
+		assert.equal((await resolveCycleSettings('alice', 'today', dir, adapters, base, HEAVY)).effort, 'max');
+		const { prompt } = await buildCyclePrompt({ name: 'alice', title: 'A' }, 'today', dir, adapters, HEAVY.lane);
+		for (const text of ['Write it up', '[main loop] Click through', 'Open the page', 'Every last corner']) assert.ok(prompt.includes(text), text);
+		assert.doesNotMatch(prompt, /Not for this cycle/);
+		assert.match(prompt, /this one may do work marked for the main loop[^]*Leave what it doesn't allow[^]*Don't mark it blocked[^]*ONE BROWSER/);
+		assert.doesNotMatch(prompt, /is not for a lane/);
+		const light = (await buildCyclePrompt({ name: 'alice', title: 'A' }, 'today', dir, adapters, LANE.lane)).prompt;
+		assert.match(light, /is not for a lane/);
+		assert.doesNotMatch(light, /this one may do/);
+	});
+});
+
+test("the main loop's turn doesn't hold a heavy lane; its own cycle does, for a while, and starts a turn for the others", async () => {
+	await withWork(async (dir, adapters) => {
+		const now = Date.now();
+		const heavy = (at) => heavyLaneHasWork(dir, 'alice', 'today', adapters, at);
+		const held = (at) => isMainLoopsTurn(dir, 'alice', adapters, at);
+		await adapters.tasks.addTodo('alice', { title: 'Run the suite', priority: 'today', mainLoop: true });
+		await noteLaneRun(dir, 'alice', now, LANE.lane);
+		assert.equal(await held(now), true);
+		assert.equal(await heavy(now), true);
+
+		const later = now + MAIN_TURN_MS;
+		assert.equal(await held(later), false);
+		await noteLaneRun(dir, 'alice', later, HEAVY.lane);
+		assert.equal(await held(later), true, 'ordinary lanes keep off what the heavy one left');
+		assert.equal(await heavy(later + HEAVY_GAP_MS - 1), false);
+		assert.equal(await heavy(later + HEAVY_GAP_MS), true);
 	});
 });

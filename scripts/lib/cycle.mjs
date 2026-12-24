@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { agentSupportsResume, agentTakesNotes, runAgent } from './agents/index.mjs';
 import { checkStop, claimMember, MAIN, otherRunners, splitBusy, waitWhilePaused } from './claims.mjs';
-import { checkLink, lanePromptLines, noteLaneRun } from './lane.mjs';
+import { checkLink, lanePromptLines, leavesMarked, noteLaneRun } from './lane.mjs';
 import { buildCleanupPrompt, leftoversSince, readClaims, snapshotDirty, withoutClaimed } from './leftovers.mjs';
 import { procId } from './lock.mjs';
 import { acknowledgeMemos, buildMemosSection } from './memos.mjs';
@@ -135,7 +135,7 @@ function leftForMainLoop(items) {
 	return `\n\nLeft for the main loop, which will do them. Not for this cycle:\n- ${list}`;
 }
 
-/** In a `lane`, items marked `mainLoop` are only named, unless blocked: anyone may unblock one. */
+/** In a `lane`, unless a heavy one, items marked `mainLoop` are only named, unless blocked: anyone may unblock one. */
 export async function buildTodoSection(member, tasksAdapter, { lane } = {}) {
 	if (!tasksAdapter) return '_(tasks adapter unavailable)_';
 	let items;
@@ -145,7 +145,7 @@ export async function buildTodoSection(member, tasksAdapter, { lane } = {}) {
 		return `_Your todo list could not be read, so there may be work here that isn't shown: ${err.message}_`;
 	}
 	if (items.length === 0) return '_No open todos._';
-	const left = lane ? items.filter((i) => i.mainLoop === true && i.status !== 'blocked') : [];
+	const left = leavesMarked(lane) ? items.filter((i) => i.mainLoop === true && i.status !== 'blocked') : [];
 	const mine = items.filter((i) => !left.includes(i));
 	return `${mine.length === 0 ? '_No open todos for this lane._' : mine.map(formatTodoForPrompt).join('\n')}${leftForMainLoop(left)}`;
 }
@@ -188,7 +188,7 @@ function formatEventForPrompt(event) {
 	return parts.join('\n');
 }
 
-/** In a `lane`, due events marked `mainLoop` are only named. */
+/** In a `lane`, unless a heavy one, due events marked `mainLoop` are only named. */
 export async function buildScheduleSections(member, scheduleAdapter, { lane } = {}) {
 	if (!scheduleAdapter) {
 		return {
@@ -197,7 +197,7 @@ export async function buildScheduleSections(member, scheduleAdapter, { lane } = 
 		};
 	}
 	const events = await scheduleAdapter.listEvents(member).catch(() => []);
-	const left = lane ? events.filter((e) => e.isDue && e.mainLoop) : [];
+	const left = leavesMarked(lane) ? events.filter((e) => e.isDue && e.mainLoop) : [];
 	const due = events.filter((e) => e.isDue && !left.includes(e));
 	const upcoming = events.filter((e) => !e.isDue);
 	return {
@@ -552,7 +552,7 @@ async function runMember({ member, claim, priority, cycleCount, opts, teamDir, l
 		// Only acknowledge on success — on failure, due events fire again
 		// next cycle (at-least-once semantics).
 		if (adapters.schedule) {
-			const served = opts.lane ? { mainLoop: false } : {};
+			const served = leavesMarked(opts.lane) ? { mainLoop: false } : {};
 			await adapters.schedule.acknowledgeDue(member.name, cycleStart, served).catch((err) => {
 				console.error(`[runner] acknowledgeDue failed for ${member.name}: ${err.message}`);
 			});
@@ -662,7 +662,7 @@ export async function runCycle({
 					failureState,
 					adapters,
 				})) ?? lastError;
-			if (opts.lane) await noteLaneRun(teamDir, member.name);
+			if (opts.lane) await noteLaneRun(teamDir, member.name, Date.now(), opts.lane);
 		} finally {
 			await claim.release();
 		}

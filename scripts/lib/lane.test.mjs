@@ -185,6 +185,9 @@ test('lane options', () => {
 	for (const lane of ['main', 'main-2', 'a/b', 'A', '']) if (lane) assert.match(laneOptionError({ ...ok, lane }), /not a usable name/);
 	assert.match(laneOptionError({ lane: null, members: ['Ann'] }), /needs --lane/);
 	assert.match(laneOptionError({ ...ok, clerkOnly: true }), /--clerk-only/);
+	assert.match(laneOptionError({ lane: null, members: null, laneHeavy: true }), /needs --lane$/);
+	assert.match(laneOptionError({ ...ok, laneHeavy: true }), /needs --lane-prompt/);
+	assert.equal(laneOptionError({ ...ok, laneHeavy: true, lanePrompt: 'app.md' }), null);
 });
 
 test('opening a lane keeps the team link out of git', async (t) => {
@@ -258,4 +261,23 @@ test('work marked for the main loop waits for it: a lane skips it, keeps its eve
 	assert.deepEqual((await json(file('Bo', 'schedule.json'))).events, []);
 	assert.equal(await lane(), 0);
 	assert.deepEqual((await ran()).slice(3), ['Bo', 'Bo', 'Bo'], 'nothing marked is left on Bo, so nothing holds the lane back');
+});
+
+test('a heavy lane does marked work, clears its events, and is not brought straight back by what it leaves', async (t) => {
+	const s = await setup(t, { members: ['Ann', 'Bo', 'Cy'] });
+	const file = (name, what) => join(s.teamDir, 'members', name, what);
+	await writeFile(file('Ann', 'todo.json'), JSON.stringify({ items: [{ id: 'm', title: 'run the suite', priority: 'pressing', mainLoop: true }] }));
+	await writeFile(file('Bo', 'schedule.json'), JSON.stringify({ events: [{ id: 'e', title: 'look', time: '2026-01-01T00:00:00.000Z', mainLoop: true }] }));
+
+	const lane = (...args) => s.run(s.checkouts.lane1, ...s.laneArgs('lane1', 'Ann,Bo,Cy'), '--once', '--max-cycles', '3', ...args);
+	const ran = async () => (await s.runs()).filter((n) => n.what === 'start').map((n) => n.member);
+	const heavy = lane('--lane-heavy');
+	assert.equal(await heavy.done, 0);
+	assert.match(heavy.out, /\[heavy lane lane1\]/);
+	assert.deepEqual(await ran(), ['Ann', 'Bo'], 'once each; Cy has nothing marked');
+	assert.deepEqual((await json(file('Bo', 'schedule.json'))).events, []);
+	assert.equal(await lane('--lane-heavy').done, 0);
+	assert.deepEqual(await ran(), ['Ann', 'Bo'], 'nor in a later run');
+	assert.equal(await lane('--max-cycles', '1').done, 0);
+	assert.deepEqual((await ran()).slice(2), ['Bo', 'Cy'], 'what is left on Ann is for the main loop');
 });

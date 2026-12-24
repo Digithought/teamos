@@ -186,7 +186,7 @@ For every event that was due at `cycleStartTime`:
 - If it has a `recurrence`: the adapter computes the next occurrence after `cycleStartTime` and writes it back to `time`. If the computed next occurrence is past `endDate`, the event is removed instead.
 - If it is one-time: the adapter removes it.
 
-A lane passes `mainLoop: false`, which leaves due events with that mark as they are: its cycle didn't serve them.
+A lane (unless a heavy one) passes `mainLoop: false`, which leaves due events with that mark as they are: its cycle didn't serve them.
 
 This is the mechanism that keeps the schedule clean. Agents never see the advancement logic; they just notice that due events disappear (one-time) or reappear with a future `time` (recurring) on the next cycle.
 
@@ -214,7 +214,7 @@ A due event is ordinary work: its owner runs when their turn comes, which in a b
 
 - Each occurrence does this once. If the cycle fails, the event is still due and wakes its owner again after 10 minutes.
 - An owner who is already running, in the main loop or a lane, is woken when that cycle ends, if the event fell due after it began.
-- Only the main loop does this. A lane that is free takes a due event in the ordinary way, unless it is marked `mainLoop`.
+- Only the main loop does this. A lane that is free takes a due event in the ordinary way, unless it is marked `mainLoop` (then only a heavy lane does).
 
 Use it where a late start costs something, such as a release window or a measurement tied to a deploy. Every use puts the other members back, so check-ins and reviews don't carry it. It shares its code with the host's wake markers: `scripts/lib/wake.mjs`.
 

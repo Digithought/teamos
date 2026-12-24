@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { cycleEffort, highestEffort, memberSettings } from './effort.mjs';
-import { isMainLoopsTurn } from './lane.mjs';
+import { heavyLaneHasWork, isMainLoopsTurn, leavesMarked } from './lane.mjs';
 import { hasUnseenMemos } from './memos.mjs';
 import { PRIORITY_ORDER } from './scheduler.mjs';
 import { matchesMainLoop, pathExists } from './util.mjs';
@@ -46,9 +46,10 @@ export function inboxPriority(summary, member) {
  *   instead of reading todo.json directly.
  * @param {{ lane?: unknown }} [options] — `lane`: set when a lane asks. Items
  *   marked `mainLoop` are no work for it, and a member whose turn it is in the
- *   main loop has none (lane.mjs).
+ *   main loop has none. For a heavy lane only marked items are (lane.mjs).
  */
 export async function memberHasWork(memberName, priority, teamDir, adapters = {}, { lane } = {}) {
+	if (lane?.heavy) return heavyLaneHasWork(teamDir, memberName, priority, adapters);
 	if (lane && (await isMainLoopsTurn(teamDir, memberName, adapters))) return false;
 	const only = lane ? { mainLoop: false } : {};
 	const memberDir = join(teamDir, 'members', memberName);
@@ -121,11 +122,11 @@ export async function memberHasWork(memberName, priority, teamDir, adapters = {}
 /**
  * The work items a cycle at `priority` serves — the same sources `memberHasWork` weighs — each as
  * `{ source, effort? }`. `effort` is the item's own override (effort.mjs). An unseen memo carries
- * none, but it still counts: it is work at the member's own effort. In a `lane`, items marked
- * `mainLoop` are left out.
+ * none, but it still counts: it is work at the member's own effort. In a `lane`, unless a heavy
+ * one, items marked `mainLoop` are left out.
  */
 export async function cycleWorkItems(memberName, priority, teamDir, adapters = {}, { lane } = {}) {
-	const only = lane ? { mainLoop: false } : {};
+	const only = leavesMarked(lane) ? { mainLoop: false } : {};
 	const ceiling = PRIORITY_ORDER.indexOf(priority);
 	const within = (p) => PRIORITY_ORDER.indexOf(p) <= ceiling;
 	const items = [];

@@ -36,6 +36,7 @@
  *   --lane <name>        Run as a lane beside the main loop (README § Lanes); needs --members
  *   --members <a,b>      Who the lane may run
  *   --lane-prompt <file> Text added to every prompt in the lane
+ *   --lane-heavy         The lane runs members for work marked mainLoop; needs --lane-prompt
  *   --dry-run            List members with work, don't invoke agent
  *   --help               Show this help
  */
@@ -139,6 +140,7 @@ function printHelp() {
 		'  --lane <name>        Run as a lane beside the main loop (README § Lanes); needs --members',
 		'  --members <a,b>      Who the lane may run',
 		'  --lane-prompt <file> Text added to every prompt in the lane',
+		'  --lane-heavy         The lane runs members for work marked mainLoop; needs --lane-prompt',
 		"  --dry-run            List members with work, don't invoke agent",
 		'  --help               Show this help',
 	];
@@ -171,6 +173,7 @@ function parseArgs(argv) {
 		lane: null, // a name here; what lane.mjs found out about it once opened
 		members: null,
 		lanePrompt: null,
+		laneHeavy: false,
 		dryRun: false,
 		budgets: {},
 		weights: { ...DEFAULT_PRIORITY_WEIGHTS },
@@ -264,6 +267,9 @@ function parseArgs(argv) {
 				break;
 			case '--lane-prompt':
 				opts.lanePrompt = argv[++i];
+				break;
+			case '--lane-heavy':
+				opts.laneHeavy = true;
 				break;
 			case '--budget': {
 				const spec = argv[++i];
@@ -363,7 +369,7 @@ async function main() {
 
 	if (opts.lane) {
 		try {
-			opts.lane = await openLane({ name: opts.lane, checkout: repoRoot, promptFile: opts.lanePrompt });
+			opts.lane = await openLane({ name: opts.lane, checkout: repoRoot, promptFile: opts.lanePrompt, heavy: opts.laneHeavy });
 		} catch (err) {
 			console.error(err.message);
 			process.exit(1);
@@ -560,7 +566,7 @@ async function main() {
 	const wakeDir = opts.lane ? null : process.env.TEAMOS_WAKE_DIR;
 	const banner = [
 		'═'.repeat(72),
-		`  teamos (${version})${opts.loop ? ' [loop mode]' : ' [single pass]'}${opts.lane ? ` [lane ${opts.lane.name}]` : ''}`,
+		`  teamos (${version})${opts.loop ? ' [loop mode]' : ' [single pass]'}${opts.lane ? ` [${opts.lane.heavy ? 'heavy ' : ''}lane ${opts.lane.name}]` : ''}`,
 		`  ${members.length} active AI member(s): ${members.map((m) => m.name).join(', ')}`,
 		`  Agent: ${opts.agent} | Messaging: ${opts.messaging} | Tasks: ${opts.tasks} | Schedule: ${opts.schedule} | Triggers: ${opts.triggers} | Watches: ${opts.watches} | Sync: ${opts.sync}`,
 		`  Model: ${opts.model} | Effort: ${opts.effort} (before member and item overrides)`,
